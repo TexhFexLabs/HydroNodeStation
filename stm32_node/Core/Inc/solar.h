@@ -2,9 +2,10 @@
 #define SOLAR_H
 #include <stdint.h>
 #include <stdbool.h>
-/* Solar statistics between two payload blocks (TD_2_0_10/11/14, TD_2_2_1). Pure
- * arithmetic, no hardware access: the periodic sampler feeds it, the uplink
- * reads a block from it and resets it once the modem accepted the block. */
+/* Solar statistics between two payload blocks (TD_2_0_10/11/14, TD_2_2_1), plus
+ * the mean MAX17048 charge rate. Pure arithmetic, no hardware access: the
+ * periodic sampler feeds it, the uplink reads a block from it and resets it
+ * once the modem accepted the block. */
 /* Base watchdog wake-up slice in seconds (from RUNTIME_MAX_SLEEP_MS / 1000) */
 #define SOLAR_WATCHDOG_TICK_S        8U
 
@@ -34,6 +35,7 @@
 #define SOLAR_I_IDLE_01MA            100U
 #define SOLAR_MISSING_U16            0xFFFFU
 #define SOLAR_MAX_U16                0xFFFEU
+#define SOLAR_CRATE_MISSING          INT16_MIN
 
 typedef struct
 {
@@ -42,12 +44,15 @@ typedef struct
     uint16_t current_01ma;  /* INA226, >= 0 */
     bool     adc_valid;
     uint16_t adc_mv;        /* Divider at PB2, scaled back to panel volts */
+    bool     crate_valid;
+    int16_t  crate_x100;    /* MAX17048 CRATE, 0.01 %/h */
 } solar_sample_t;
 
 typedef struct
 {
-    uint32_t ina_n, adc_n, sun_n, any_n;
+    uint32_t ina_n, adc_n, sun_n, any_n, crate_n;
     uint64_t sum_mv, sum_01ma, sum_uw, sum_adc_mv;
+    int64_t  sum_crate;
 } solar_acc_t;
 
 typedef struct
@@ -58,10 +63,12 @@ typedef struct
     uint16_t e_01mwh;    /* Energy since the last block, 0.1 mWh */
     uint16_t sun_ratio;  /* Sunshine ratio since the last block, 0.01 % */
     uint16_t adc_mv;     /* ADC mean voltage, mV */
+    int16_t  crate_x100; /* Mean charge rate, 0.01 %/h, SOLAR_CRATE_MISSING if none */
 } solar_block_t;
 
 void Solar_Reset(solar_acc_t *acc);
 void Solar_Add(solar_acc_t *acc, const solar_sample_t *s);
-/* Fields without a single valid sample carry 0xFFFF; sums saturate at 0xFFFE. */
+/* Fields without a single valid sample carry 0xFFFF (charge rate: INT16_MIN);
+ * sums saturate at 0xFFFE. */
 void Solar_Block(const solar_acc_t *acc, solar_block_t *out);
 #endif

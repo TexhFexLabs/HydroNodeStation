@@ -190,3 +190,24 @@ int32_t MAX17048_ReadGauge(MAX17048_Gauge_t *gauge)
     gauge->crate_x100 = max17048_crate_x100(crate);
     return MAX17048_OK;
 }
+
+int32_t MAX17048_ReadCrate(int16_t *crate_x100)
+{
+    uint16_t crate;
+
+    if (crate_x100 == NULL)
+    {
+        return MAX17048_ERR_PARAM;
+    }
+    *crate_x100 = MAX17048_CRATE_INVALID;
+    if (s_initialised == 0U)
+    {
+        return MAX17048_ERR_INIT;
+    }
+    if (max17048_read_reg(MAX17048_REG_CRATE, &crate) != HAL_OK)
+    {
+        return MAX17048_ERR_I2C;
+    }
+    *crate_x100 = max17048_crate_x100(crate);
+    return MAX17048_OK;
+}

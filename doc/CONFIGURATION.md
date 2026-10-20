@@ -164,7 +164,7 @@ All regular ports (2, 3, and 4) carry the 20-byte solar/battery block. Port 4 ca
 | 6 | Solar energy since the last block | u16 | 0.1 mWh | `0xFFFF` |
 | 8 | Sunshine ratio since the last block | u16 | 0.01 % | `0xFFFF` |
 | 10 | State of charge | u16 | 0.01 % | `0xFFFF` |
-| 12 | Charge rate | i16 | 0.01 %/h | `0x8000` |
+| 12 | Charge rate MAX17048, mean of the 8 s samples (snapshot if none) | i16 | 0.01 %/h | `0x8000` |
 | 14 | Board temperature | i16 | 0.01 °C | `0x8000` |
 | 16 | Counter 1 (PA4) since the last block | u16 | pulses | `0xFFFF` = off |
 | 18 | Counter 2 (PA5) since the last block | u16 | pulses | `0xFFFF` = off |

@@ -37,5 +37,7 @@ int32_t MAX17048_Init(void);
 /* SOC and charge rate for the payload block; also clears a pending alert. */
 int32_t MAX17048_ReadGauge(MAX17048_Gauge_t *gauge);
 int32_t MAX17048_Read(MAX17048_Data_t *data);
+/* Charge rate only, for the 8 s sampler; MAX17048_CRATE_INVALID on failure. */
+int32_t MAX17048_ReadCrate(int16_t *crate_x100);
 
 #endif /* MAX17048_H */

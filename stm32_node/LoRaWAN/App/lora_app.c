@@ -1347,7 +1347,8 @@ static void BuildBlock(payload_block_t *block)
   /* Also re-acknowledges a pending MAX17048 alert; sentinels on failure. */
   (void)MAX17048_ReadGauge(&gauge);
   block->soc_x100 = gauge.soc_x100;
-  block->crate_x100 = gauge.crate_x100;
+  /* Mean of the 8 s samples; the snapshot only when the block has none. */
+  block->crate_x100 = (solar.crate_x100 != SOLAR_CRATE_MISSING) ? solar.crate_x100 : gauge.crate_x100;
   bool temperature_ok = SYS_ReadBoardTemperature(&block->board_t_x100);
   if (!temperature_ok) block->board_t_x100 = INT16_MIN;
   Fault_ComponentResult(FAULT_COMP_TEMP_SENSOR, temperature_ok, 0U);
@@ -1837,6 +1838,8 @@ static void SampleSolar(void)
   /* The divider is measured as well, also as a cross-check of VBUS. */
   sample.adc_valid = SYS_ReadSolarMv(&sample.adc_mv);
   Fault_ComponentResult(FAULT_COMP_SOLAR_ADC, sample.adc_valid, 0U);
+  /* CRATE moves in 0.208 %/h steps; the block carries the mean of all samples. */
+  sample.crate_valid = MAX17048_ReadCrate(&sample.crate_x100) == MAX17048_OK;
   Solar_Add(&solar_acc, &sample);
 }
 

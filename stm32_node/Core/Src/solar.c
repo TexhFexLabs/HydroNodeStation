@@ -32,6 +32,11 @@ void Solar_Add(solar_acc_t *acc, const solar_sample_t *s)
         acc->adc_n++;
         acc->sum_adc_mv += s->adc_mv;
     }
+    if (s->crate_valid)
+    {
+        acc->crate_n++;
+        acc->sum_crate += s->crate_x100;
+    }
     bool is_sun = false;
     if (s->ina_valid && s->current_01ma >= SOLAR_I_IDLE_01MA)
     {
@@ -69,4 +74,13 @@ void Solar_Block(const solar_acc_t *acc, solar_block_t *out)
     out->sun_ratio = (acc->any_n == 0U) ? (uint16_t)SOLAR_MISSING_U16
                                         : (uint16_t)(((uint64_t)acc->sun_n * 10000U) / acc->any_n);
     out->adc_mv = mean16(acc->sum_adc_mv, acc->adc_n);
+    /* Rounded half away from zero; every sample is within +-32767. */
+    if (acc->crate_n == 0U)
+        out->crate_x100 = SOLAR_CRATE_MISSING;
+    else
+    {
+        int64_t half = (int64_t)(acc->crate_n / 2U);
+        int64_t sum = acc->sum_crate;
+        out->crate_x100 = (int16_t)((sum >= 0 ? sum + half : sum - half) / (int64_t)acc->crate_n);
+    }
 }
