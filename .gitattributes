@@ -1,0 +1,8 @@
+# Binary formats: never convert line endings
+*.pdf binary
+*.zip binary
+*.xlsx binary
+*.pptx binary
+*.png binary
+*.jpg binary
+*.3mf binary
