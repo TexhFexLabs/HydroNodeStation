@@ -10,6 +10,7 @@ No mains power. No Wi-Fi. No SIM card. Just sun, one LiPo cell and 868 MHz.
 [![Live data](https://img.shields.io/badge/Live%20data-online-22c55e?style=for-the-badge)](https://hydronode.tech/stations/public/0f1df7db-473a-45fd-a4a0-1dfb69802d19)
 [![Firmware](https://img.shields.io/badge/Firmware-2.2.0-4f46e5?style=for-the-badge)](stm32_node/)
 [![Hardware](https://img.shields.io/badge/PCB-1.1-0ea5e9?style=for-the-badge)](hardware/pcb-1.1/)
+[![OSHWLab](https://img.shields.io/badge/OSHWLab-fork%20the%20design-1677ff?style=for-the-badge)](https://oshwlab.com/knollfelix004/project_fegzdygg)
 
 [![Build](https://github.com/TexhFexLabs/HydroNodeStation/actions/workflows/build.yml/badge.svg)](https://github.com/TexhFexLabs/HydroNodeStation/actions/workflows/build.yml)
 [![Hardware: CERN-OHL-S-2.0](https://img.shields.io/badge/Hardware-CERN--OHL--S--2.0-blue)](LICENSE)
@@ -41,7 +42,7 @@ No mains power. No Wi-Fi. No SIM card. Just sun, one LiPo cell and 868 MHz.
 | **Measures** | Temperature, humidity, pressure, CO2, PM1 to PM10 with particle counts, UV index, battery, solar power |
 | **Radio** | LoRaWAN Class A, EU868, on one chip with the MCU (STM32WLE5) |
 | **Power** | 570 mW solar panel, 1S LiPo, three buck-boost rails, fuel gauge, solar power meter |
-| **Board** | Own 4-layer PCB, 70 x 50 mm, assembled by JLCPCB |
+| **Board** | Own 4-layer PCB, 70 x 50 mm, assembled by JLCPCB, open on [OSHWLab](https://oshwlab.com/knollfelix004/project_fegzdygg) |
 | **Enclosure** | 3D-printed Stevenson screen and board box |
 | **Status** | Revision 2 running in the field since October 2026 without problems |
 | **Data** | Live and public on [hydronode.tech](https://hydronode.tech/stations/public/0f1df7db-473a-45fd-a4a0-1dfb69802d19), free to use |
@@ -97,7 +98,12 @@ The set is a starting point, not a limit. Any I2C sensor fits on the Qwiic conne
 
 <br>
 
-Designed from scratch in EasyEDA Pro, fabricated and assembled at JLCPCB. Schematic, every layer, Gerber files and the BOM with LCSC part numbers are in [`hardware/pcb-1.1/`](hardware/pcb-1.1/).
+Designed from scratch in EasyEDA Pro, fabricated and assembled at JLCPCB.
+
+| Open the design | |
+|---|---|
+| **[OSHWLab project](https://oshwlab.com/knollfelix004/project_fegzdygg)** | Opens in EasyEDA Pro in the browser. Fork it, change it, or order it with assembly straight from the editor. Entry in [EasyEDA Spark 2026](https://oshwlab.com/activities/stars2026) |
+| **[`hardware/pcb-1.1/`](hardware/pcb-1.1/)** | The same design as files: EasyEDA Pro project, schematic PDF, every layer, Gerber, BOM and pick and place |
 
 | Function | Part |
 |---|---|
@@ -183,7 +189,7 @@ The complete path from ordering parts to seeing your own readings on the dashboa
 
 ### Step 1: order the PCB
 
-1. Open the [OSHWLab project](https://oshwlab.com/knollfelix004/project_fegzdygg) and fork it. It opens in EasyEDA Pro in the browser, no desktop EDA needed. Or take the Gerber files and BOM from [`hardware/pcb-1.1/`](hardware/pcb-1.1/).
+1. Open the [OSHWLab project](https://oshwlab.com/knollfelix004/project_fegzdygg) and fork it. It opens in EasyEDA Pro in the browser, no desktop EDA needed. Or take Gerber, BOM and pick and place files from [`hardware/pcb-1.1/`](hardware/pcb-1.1/).
 2. Order through JLCPCB: 4 layers, standard process, nothing exotic.
 3. Enable SMT assembly. This matters. The STM32WLE5, the balun and the RF switch are fine-pitch parts, and hand soldering them is where most rebuilds fail.
 4. Populate only the sensors you need, see the cost table below.
@@ -403,7 +409,7 @@ HydroNodeStation/
 │   ├── tests/           Host-side regression tests, no hardware required
 │   └── cmake/           Toolchain files
 ├── hardware/
-│   ├── pcb-1.1/         Schematic, layer PDF, Gerber, BOM for the current board
+│   ├── pcb-1.1/         EasyEDA project, schematic, layers, Gerber, BOM, pick and place
 │   ├── CAD/             Stevenson screen and board box, .3mf
 │   └── datasheets/      Component datasheets, vendor copyright, see LICENSING.md
 ├── doc/
