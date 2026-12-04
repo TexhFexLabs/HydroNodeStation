@@ -45,7 +45,7 @@ The modem performs OTAA after a restart; this is not full session continuation. 
 
 ## Payload compatibility and diagnostics
 
-Firmware 2.0 sends 32/34/32 bytes on fPort 2/3/4 (ports 2 and 3 end in the solar and fuel gauge block) and fault frames on fPort 99, see [CONFIGURATION.md](CONFIGURATION.md). Scaling of the base fields is unchanged. Missing unsigned fields are `0xFFFF`; missing signed fields are `0x8000`. Consumers must decode these as missing, not large numeric readings. Use [payload-decoder.js](payload-decoder.js); it still reads 1.x frames. The HydroNode backend marks such channels with a per-channel missing value and reads fPort 99 without a layout.
+Firmware 2.2 sends 30/32/50 bytes on fPort 2/3/4 (all three end in the 20-byte solar and fuel gauge block; 2.0 and 2.1 sent 32/34/32 with a 22-byte block on ports 2 and 3 only) and fault frames on fPort 99, see [CONFIGURATION.md](CONFIGURATION.md). Scaling of the base fields is unchanged. Missing unsigned fields are `0xFFFF`; missing signed fields are `0x8000`. Consumers must decode these as missing, not large numeric readings. Use [payload-decoder.js](payload-decoder.js); it still reads 1.x frames. The HydroNode backend marks such channels with a per-channel missing value and reads fPort 99 without a layout.
 
 Downlink `0x12` on fPort 2 asks for a status report (firmware 2.1.1): open problems, firmware version and option byte again on fPort 99 (`0x0545`, see [CONFIGURATION.md](CONFIGURATION.md)), then the settings report on fPort 6. Everything goes through the fault queue and the regular extra-uplink slot after TXDONE.
 

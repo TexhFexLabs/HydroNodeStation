@@ -49,7 +49,7 @@ I2C2 on PA11 (SDA) / PA12 (SCL) carries SHT45 0x44, BMP390 0x77, LTR390 0x53, SC
 | Settings report (fPort 6) | after every join, after every `10`/`14`, otherwise daily | `Core/Inc/device_settings.h` |
 | SCD41 first / useful shot | 12 / 6 s before the uplink | `lora_app.h` |
 | SPS30 start | 16.5 s before the uplink | `lora_app.h` |
-| Solar sample (INA226 + ADC) | every 30 s in NORMAL and SAVE | `lora_app.c` |
+| Solar sample (INA226 + ADC + charge rate) | every 8 s in NORMAL and SAVE (`SOLAR_SAMPLE_WATCHDOG_TICKS` × 8 s) | `Core/Inc/solar.h` |
 | MAX17048 | hibernate, measures every 45 s on its own | `max17048.c` |
 | Link check | 24 h after the join, then daily; rejoin after 3 unanswered days | `Core/Inc/link_check.h` |
 | Charger CE pulse | 500 ms every 2 h | `lora_app.c` |
@@ -147,7 +147,7 @@ All fields are big-endian. Every port has one fixed length. Missing unsigned val
 | 3 | 32 | Base (10) + CO2 (2) + block (20) |
 | 4 | 50 | Base (10) + CO2 (2) + PM (18) + block (20) |
 | 5 | 26 | Diagnostics on request, layout in RELIABILITY.md |
-| 6 | 18 | Settings report (firmware 2.1), below |
+| 6 | 18 | Settings report (since firmware 2.1), below |
 | 99 | 4 to 32 | Faults, events, command acknowledgements |
 
 All regular ports (2, 3, and 4) carry the 20-byte solar/battery block. Port 4 carries SPS30 PM1/2.5/4/10 and NC0.5..NC10 without typical size (50 bytes <= 51 bytes DR0-DR2 in EU868).
@@ -188,9 +188,9 @@ All regular ports (2, 3, and 4) carry the 20-byte solar/battery block. Port 4 ca
 | 14 | Resume mV | u16 |
 | 16 | Flags: bit 0 Standby possible (IWDG_STDBY cleared), bit 1 values from the stored record, bit 2 contact counters built in | u16 |
 
-Example with the factory values: `01 02 01 02 00 00 012C 0DAC 0CE4 0C80 0E10 0001`.
+Example with the factory values on firmware 2.2: `01 02 02 02 00 00 012C 0DAC 0CE4 0C80 0E10 0001`.
 
-Firmware 1.x frames (port 2 with 10 bytes, port 3 with 12) still decode without the block, so a station keeping its DevEUI stays readable during the swap. Port 2 grows from 10 to 32 bytes; at SF12 an uplink takes about 1.5 s instead of 1.0 s, so the TTN fair use (30 s uplink airtime per day) gets tight at 180 s on poor links.
+Firmware 1.x frames (port 2 with 10 bytes, port 3 with 12) still decode without the block, so a station keeping its DevEUI stays readable during the swap. Port 2 grows from 10 to 30 bytes; at SF12 an uplink takes about 1.5 s instead of 1.0 s, so the TTN fair use (30 s uplink airtime per day) gets tight at 180 s on poor links.
 
 ## Faults and events (fPort 99)
 

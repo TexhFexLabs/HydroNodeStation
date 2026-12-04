@@ -80,3 +80,8 @@ development LoRaWAN key material and personal data (see [SECURITY.md](../SECURIT
 Firmware 2.0 for hardware revision 2 (PCB 1.1) was developed in the public
 repository on the branch `pcb-1.1-firmware-2.0`; its commit messages carry the
 planning references (`Refs TD_2_0_n`). Revision 1 boards stay on firmware 1.6.x.
+
+Firmware 2.2.0 (solar block on all three ports, 8 s solar sampling, sunshine
+as a ratio, mean charge rate) closed the branch. A revision 2 station has run
+in the field since October 2026 without problems; that long-term operation
+replaced the bench checklist as the acceptance test.

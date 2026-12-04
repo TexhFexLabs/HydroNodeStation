@@ -8,7 +8,7 @@ STM32WLE5 die that carries the MCU and the LoRa radio on one chip. Designed
 from scratch in EasyEDA Pro, fabricated at JLCPCB, deployed outdoors, and
 streaming live data right now with no login required.
 
-**Live public dashboard: https://hydronode.tech/stations/public/004dd7e7-5c27-4de0-bff5-24116f721658**
+**Live public dashboard: https://hydronode.tech/stations/public/0f1df7db-473a-45fd-a4a0-1dfb69802d19**
 
 | | |
 |---|---|

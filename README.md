@@ -10,13 +10,13 @@
   [![Docs: CC BY-SA 4.0](https://img.shields.io/badge/Docs-CC%20BY--SA%204.0-lightgrey)](LICENSES/CC-BY-SA-4.0.txt)
   [![MCU](https://img.shields.io/badge/MCU-STM32WLE5-blue)](https://www.st.com/en/microcontrollers-microprocessors/stm32wle5cc.html)
   [![Network](https://img.shields.io/badge/Network-LoRaWAN%20868%20MHz-orange)](https://lora-alliance.org/)
-  [![Live Data](https://img.shields.io/badge/Live%20Data-Online-brightgreen)](https://hydronode.tech/stations/public/004dd7e7-5c27-4de0-bff5-24116f721658)
+  [![Live Data](https://img.shields.io/badge/Live%20Data-Online-brightgreen)](https://hydronode.tech/stations/public/0f1df7db-473a-45fd-a4a0-1dfb69802d19)
 </div>
 
 ---
 
 > **Live now.** A station is deployed outdoors and streaming real sensor data.
-> [View the live dashboard.](https://hydronode.tech/stations/public/004dd7e7-5c27-4de0-bff5-24116f721658)
+> [View the live dashboard.](https://hydronode.tech/stations/public/0f1df7db-473a-45fd-a4a0-1dfb69802d19)
 
 <div align="center">
   <img src="doc/assets/dashboard_preview.png" width="720" alt="HydroNode live dashboard showing HydroNodeStation sensor data" />
@@ -34,7 +34,7 @@ HydroNodeStation is a monitoring node that needs no mains power, no Wi-Fi and no
 
 It is not a paper design. It was built, assembled and deployed as part of a university engineering project, and one station has been reporting continuously.
 
-**Project status:** hardware revision 2 (PCB 1.1) is the supported board, firmware 2.1.0 is written for it and awaits its field acceptance test. Revision 1 boards stay on firmware 1.6.x, which is deployed; one station is live in the field. Long-term solar autonomy through a winter is not verified yet. See [Power budget](#power-budget-measured) for measured numbers instead of estimates.
+**Project status:** hardware revision 2 (PCB 1.1) with firmware 2.2.0 is the supported build. A revision 2 station has been running in the field since October 2026 without problems, which closed its acceptance test. Revision 1 boards stay on firmware 1.6.x. Long-term solar autonomy through a winter is not verified yet. See [Power budget](#power-budget-measured) for measured numbers instead of estimates.
 
 <div align="center">
   <img src="doc/assets/station_outdoor.jpg" width="420" alt="HydroNodeStation deployed outdoors, Stevenson screen mounted on a railing post" />
@@ -47,7 +47,7 @@ It is not a paper design. It was built, assembled and deployed as part of a univ
 
 | | |
 |---|---|
-| Live dashboard | [hydronode.tech](https://hydronode.tech/stations/public/004dd7e7-5c27-4de0-bff5-24116f721658) |
+| Live dashboard | [hydronode.tech](https://hydronode.tech/stations/public/0f1df7db-473a-45fd-a4a0-1dfb69802d19) |
 | Hardware design (EasyEDA Pro / OSHWLab) | [oshwlab.com/knollfelix004/project_fegzdygg](https://oshwlab.com/knollfelix004/project_fegzdygg) |
 | Build a station | [Jump to the build guide](#build-a-station) |
 | Firmware reference | [doc/GETTING_STARTED.md](doc/GETTING_STARTED.md) |
@@ -70,7 +70,7 @@ It is not a paper design. It was built, assembled and deployed as part of a univ
 | UV index | Lite-On **LTR390** | 0x53 | UVA and ambient light |
 | Battery state of charge | Maxim **MAX17048** | 0x36 | Fuel gauge, no sense resistor needed |
 
-All six share one I2C bus. Sensors are commanded into their own sleep states between measurements. The SPS30 sits on a separate 5 V rail that the firmware switches off entirely through a GPIO.
+All six share one I2C bus. Sensors are commanded into their own sleep states between measurements. The SPS30 sits on a separate 5 V rail (EN5V, PA9). Firmware 2.x switches it on at boot and keeps it on; between measurements the SPS30 sleeps over I2C.
 
 The sensor set is a starting point, not a limit. Any I2C sensor can be added on the Qwiic connector (CN2) with a firmware adaptation, see [doc/ADDING_SENSORS.md](doc/ADDING_SENSORS.md).
 
@@ -312,14 +312,14 @@ Sensors only. The board itself, the RF section, the power stage and the fabricat
 
 ## Firmware
 
-Firmware 2.1.0 runs on PCB 1.1. Since 2.1 the send interval and the four battery thresholds can be changed by downlink `14` and the station reports the values in effect on fPort 6. It keeps everything firmware 1.6 brought (fix of the uplink outage after 49.71 days, watchdog and progress recovery, robust sensor shutdown, battery recovery, transactional NVM) and adds solar and fuel gauge data on ports 2 and 3, fault and event reports on fPort 99, command acknowledgements, an adaptive measurement plan with a Standby stage for deep discharge, a daily link check with rejoin, and the installation mode. See [doc/CONFIGURATION.md](doc/CONFIGURATION.md) and [doc/RELIABILITY.md](doc/RELIABILITY.md).
+Firmware 2.2.0 runs on PCB 1.1. Since 2.1 the send interval and the four battery thresholds can be changed by downlink `14` and the station reports the values in effect on fPort 6. It keeps everything firmware 1.6 brought (fix of the uplink outage after 49.71 days, watchdog and progress recovery, robust sensor shutdown, battery recovery, transactional NVM) and adds solar and fuel gauge data on ports 2, 3 and 4, fault and event reports on fPort 99, command acknowledgements, an adaptive measurement plan with a Standby stage for deep discharge, a daily link check with rejoin, and the installation mode. See [doc/CONFIGURATION.md](doc/CONFIGURATION.md) and [doc/RELIABILITY.md](doc/RELIABILITY.md).
 
 The firmware runs on the STM32Cube ecosystem with the Semtech **LoRa Basics Modem**.
 
 - **STOP2 deep sleep** between transmissions, capped at 8 seconds so the independent watchdog stays fed.
 - **3 minute measurement cycle** (`APP_TX_DUTYCYCLE`), adjustable over the air between 30 and 3600 seconds.
 - **CO2 every fifth uplink, particulate matter every tenth.** The expensive sensors do not run every cycle.
-- **Solar sampling every 30 seconds.** INA226 voltage, current and power, energy and sunshine time, plus the panel voltage on the ADC, collected into a 22-byte block on ports 2 and 3.
+- **Solar sampling every 8 seconds**, on the watchdog wake-up. INA226 voltage, current and power, energy, the share of sunshine and the mean MAX17048 charge rate, collected into a 20-byte block on ports 2, 3 and 4. The panel voltage on the ADC is still sampled for fault reports but no longer sent (firmware 2.2).
 - **LoRaWAN Class A** with network-controlled adaptive data rate and a daily link check. Three days without an answer trigger a rejoin.
 - **Faults reach the backend.** Missing sensors, read errors, supply states, rejoins and every restart with its reason are reported on fPort 99.
 - **Staggered pre-wakeup.** Slow sensors start ahead of the transmit window so the MCU sleeps through their measurement time instead of waiting for them.
@@ -395,7 +395,7 @@ HydroNodeStation/
 │   ├── GETTING_STARTED.md          Firmware reference
 │   ├── CONFIGURATION.md            Pins, timing, power modes, payloads, fault codes, downlinks
 │   ├── ADDING_SENSORS.md           Where your own Qwiic/I2C sensor goes in the firmware
-│   ├── RELIABILITY.md              Reliability and rollout notes, firmware 1.6 and 2.0
+│   ├── RELIABILITY.md              Reliability and rollout notes, firmware 1.6 and 2.x
 │   ├── DEVELOPMENT_HISTORY.md      Issue and pull request record of the private phase
 │   ├── payload-decoder.js          LoRaWAN payload decoder
 │   ├── open-source-documentation/  OSHWLab project description
