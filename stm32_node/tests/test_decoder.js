@@ -4,6 +4,7 @@ assert.equal(decodeUplink({fPort:2,bytes:[254,12,0,0,0,0,16,104,0,0]}).data.temp
 assert.equal(decodeUplink({fPort:2,bytes:[128,0,255,255,0,0,255,255,0,0]}).data.temperature,null);
 assert.equal(decodeUplink({fPort:2,bytes:[128,0,255,255,0,0,255,255,0,0]}).data.battery_mv,null);
 assert.ok(decodeUplink({fPort:2,bytes:[0]}).errors);
+assert.ok(decodeUplink({fPort:7,bytes:[]}).errors);
 assert.ok(decodeUplink({fPort:6,bytes:[]}).errors);
 assert.ok(decodeUplink({fPort:2,bytes:Array(10).fill(-1)}).errors);
 const full=Array(32).fill(255);full[0]=128;full[1]=0;
@@ -18,4 +19,66 @@ assert.equal(diag.last_fault,5);assert.equal(diag.last_fault_detail,9);
 assert.equal(diag.modem_panics,300);assert.equal(diag.nvm_errors,7);
 assert.equal(diag.last_nvm_error,3);
 assert.ok(decodeUplink({fPort:5,bytes:Array(22).fill(0)}).errors);
-console.log('Decoder: negative temperatures, null sentinels, lengths, diagnostic uint32, split fault code and anomaly counters passed');
+/* Firmware 2.2: port 2 = 30 bytes, port 3 = 32 bytes, port 4 = 50 bytes with 20-byte block. */
+const base=[254,12,17,168,39,148,15,147,1,94];
+const block=[20,3,4,210,2,120,0,77,14,16,20,60,34,61,254,191,9,41,0,12,255,255];
+const p2_leg=decodeUplink({fPort:2,bytes:[...base,...block]}).data;
+assert.equal(p2_leg.temperature,-5);assert.equal(p2_leg.solar_mv,5123);assert.equal(p2_leg.solar_adc_mv,5180);
+assert.equal(p2_leg.soc,87.65);
+const block20=[20,3,4,210,2,120,0,77,14,16,34,61,254,191,9,41,0,12,255,255];
+const p2=decodeUplink({fPort:2,bytes:[...base,...block20]}).data;
+assert.equal(p2.temperature,-5);assert.equal(p2.solar_mv,5123);assert.equal(p2.solar_ma,123.4);
+assert.equal(p2.solar_mw,632);assert.equal(p2.solar_mwh,7.7);assert.equal(p2.sun_ratio,36);
+assert.equal(p2.soc,87.65);assert.equal(p2.charge_rate,-3.21);
+assert.equal(p2.board_temperature,23.45);assert.equal(p2.counter1,12);assert.equal(p2.counter2,null);
+const p3=decodeUplink({fPort:3,bytes:[...base,2,100,...block20]}).data;
+assert.equal(p3.co2_ppm,612);assert.equal(p3.solar_mv,5123);assert.equal(p3.counter2,null);
+const pm9=Array(18).fill(0);pm9[0]=0;pm9[1]=10;
+const p4=decodeUplink({fPort:4,bytes:[...base,2,100,...pm9,...block20]}).data;
+assert.equal(p4.co2_ppm,612);assert.equal(p4.pm1_0,1.0);assert.equal(p4.solar_mv,5123);assert.equal(p4.soc,87.65);
+const missing=[...base,...Array(20).fill(255)];missing[22]=128;missing[23]=0;missing[24]=128;missing[25]=0;
+const m=decodeUplink({fPort:2,bytes:missing}).data;
+assert.equal(m.solar_mv,null);assert.equal(m.charge_rate,null);assert.equal(m.board_temperature,null);
+assert.equal(m.soc,null);assert.equal(m.counter1,null);
+assert.equal(decodeUplink({fPort:2,bytes:[...base]}).data.solar_mv,undefined);
+assert.ok(decodeUplink({fPort:2,bytes:Array(31).fill(0)}).errors);
+assert.ok(decodeUplink({fPort:3,bytes:Array(33).fill(0)}).errors);
+assert.ok(decodeUplink({fPort:4,bytes:Array(34).fill(0)}).errors);
+/* Port 99: 1 to 8 entries of code + detail (TD_2_0_15). */
+const boot=decodeUplink({fPort:99,bytes:[5,64,2,11,5,65,2,0]}).data.entries;
+assert.equal(boot.length,2);
+assert.equal(boot[0].code,'0x0540');assert.equal(boot[0].reason,'CPU fault');
+assert.deepEqual(boot[0].reset_flags,['pin','brown-out','IWDG']);
+assert.equal(boot[1].version,'2.0');assert.equal(boot[1].state,false);
+const f=decodeUplink({fPort:99,bytes:[1,2,0,119, 130,5,0,7, 3,32,13,172, 131,35,255,255,
+  6,16,0,0, 6,171,0,4, 5,79,0,3, 7,153,0,5]}).data.entries;
+assert.equal(f.length,8);
+assert.equal(f[0].text,'BMP390 not found at start');assert.equal(f[0].i2c_address,0x77);
+assert.equal(f[1].resolved,true);assert.equal(f[1].text,'SPS30 reads again');assert.equal(f[1].part,'SPS30');assert.equal(f[1].detail,7);
+assert.equal(f[2].battery_mv,3500);assert.equal(f[2].state,true);
+assert.equal(f[3].battery_mv,null);assert.equal(f[3].text,'Battery reading invalid');
+assert.equal(f[4].text,'Command 0x10 executed');assert.equal(f[5].text,'Command 0xAB unknown command');
+assert.equal(f[6].text,'Fault queue overflow');assert.equal(f[7].text,'Code 0x0799, detail 5');
+assert.ok(decodeUplink({fPort:99,bytes:[1,2,0,119,0,0]}).errors);
+assert.ok(decodeUplink({fPort:99,bytes:[]}).errors);
+assert.ok(decodeUplink({fPort:99,bytes:Array(36).fill(0)}).errors);
+/* Port 6 settings report and the 0x14 answer (firmware 2.1), against the backend vectors. */
+const vectors=require('./vectors/station-settings-vectors.json');
+const hex=h=>h.match(/../g).map(x=>parseInt(x,16));
+for (const v of vectors.fport6) {
+  const r=decodeUplink({fPort:6,bytes:hex(v.hex)}).data;
+  assert.equal(r.firmware,v.firmware);assert.equal(r.hardware,v.hardware);assert.equal(r.revision,v.revision);
+  assert.equal(r.power_state,v.powerState);assert.equal(r.interval_s,v.intervalSeconds);
+  assert.equal(r.save_mv,v.saveMv);assert.equal(r.recovery_mv,v.recoveryMv);
+  assert.equal(r.standby_mv,v.standbyMv);assert.equal(r.resume_mv,v.resumeMv);
+  assert.equal(r.iwdg_stdby_ok,(v.flags&1)!==0);assert.equal(r.from_nvm,(v.flags&2)!==0);
+}
+assert.ok(decodeUplink({fPort:6,bytes:hex(vectors.fport6Invalid[0].hex)}).errors);
+assert.ok(decodeUplink({fPort:6,bytes:hex(vectors.fport6Invalid[1].hex)}).errors);
+const acks=decodeUplink({fPort:99,bytes:[6,20,0,0, 6,20,0,1, 6,20,0,3, 5,65,2,1]}).data.entries;
+assert.equal(acks[0].text,'Device settings applied');assert.equal(acks[1].text,'Device settings refused, values invalid');
+assert.equal(acks[2].text,'Device settings could not be saved');assert.equal(acks[3].version,'2.1');
+const status=decodeUplink({fPort:99,bytes:[0x05,0x45,0,2,0x05,0x41,2,1,0x01,0x04,0,0x62,0x06,0x12,0,0]}).data.entries;
+assert.equal(status[0].open_states,2);assert.equal(status[0].text,'Status report, 2 open problems follow');
+assert.equal(status[1].version,'2.1');assert.equal(status[2].i2c_address,0x62);assert.equal(status[3].text,'Command 0x12 executed');
+console.log('Decoder: negative temperatures, null sentinels, lengths, diagnostic uint32, split fault code and anomaly counters, 2.0 block on ports 2/3, 1.x lengths port 99 fault entries, port 6 settings report, 0x0614 answers and 0x0545 status report passed');

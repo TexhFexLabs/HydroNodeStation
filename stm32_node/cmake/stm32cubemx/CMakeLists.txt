@@ -80,6 +80,15 @@ set(MX_Application_Src
     ${CMAKE_CURRENT_SOURCE_DIR}/../../LoRaWAN/App/CayenneLpp.c
     ${CMAKE_CURRENT_SOURCE_DIR}/../../LoRaWAN/App/lora_app.c
     ${CMAKE_CURRENT_SOURCE_DIR}/../../Core/Src/power_policy.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../Core/Src/device_settings.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../Core/Src/link_check.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../Core/Src/solar.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../Core/Src/payload.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../Core/Src/fault_report.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../Core/Src/pulse_counter.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../Core/Src/ina226.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../Core/Src/adc.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../Core/Src/adc_if.c
     ${CMAKE_CURRENT_SOURCE_DIR}/../../Core/Src/nvm_store.c
     ${CMAKE_CURRENT_SOURCE_DIR}/../../Core/Src/nvm_port.c
     ${CMAKE_CURRENT_SOURCE_DIR}/../../Core/Src/runtime_health.c
@@ -94,8 +103,10 @@ set(MX_Application_Src
     ${CMAKE_CURRENT_SOURCE_DIR}/../../Core/Src/sys_sensors.c
     ${CMAKE_CURRENT_SOURCE_DIR}/../../Core/Src/timer_if.c
     ${CMAKE_CURRENT_SOURCE_DIR}/../../Core/Src/usart_if.c
-    ${CMAKE_CURRENT_SOURCE_DIR}/../../Core/Src/sw_uart.c
     ${CMAKE_CURRENT_SOURCE_DIR}/../../Core/Src/bq25185.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../Core/Src/power_rail.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../Core/Src/standby.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../Core/Src/led.c
     ${CMAKE_CURRENT_SOURCE_DIR}/../../Core/Src/debug_profile.c
     ${CMAKE_CURRENT_SOURCE_DIR}/../../Core/Src/rng.c
     ${CMAKE_CURRENT_SOURCE_DIR}/../../Core/Src/rtc.c
@@ -105,6 +116,7 @@ set(MX_Application_Src
     ${CMAKE_CURRENT_SOURCE_DIR}/../../Core/Src/stm32wlxx_hal_msp.c
     ${CMAKE_CURRENT_SOURCE_DIR}/../../Core/Src/sysmem.c
     ${CMAKE_CURRENT_SOURCE_DIR}/../../Core/Src/syscalls.c
+    # ADD YOUR SENSOR: list your driver's .c file next to the others below.
     ${CMAKE_CURRENT_SOURCE_DIR}/../../Core/Src/sht45.c
     ${CMAKE_CURRENT_SOURCE_DIR}/../../Core/Src/bmp390.c
     ${CMAKE_CURRENT_SOURCE_DIR}/../../Core/Src/ltr390.c

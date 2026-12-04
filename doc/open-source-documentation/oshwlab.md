@@ -1,20 +1,20 @@
 # HydroNodeStation: Solar-Powered Open-Source Environmental Monitoring Node (STM32WLE5 + LoRaWAN)
 
-> **[IMAGE 1, COVER]** Finished station mounted outdoors, Stevenson screen and
-> solar panel visible, daylight. *Set this image as the project cover.*
+> **[IMAGE 1, COVER]** `doc/assets/station_field.jpg`: Stevenson screen with the
+> sensor head and the board box with antenna. *Set this image as the project cover.*
 
 A solar-powered, six-channel environmental sensor node built around a bare
 STM32WLE5 die that carries the MCU and the LoRa radio on one chip. Designed
 from scratch in EasyEDA Pro, fabricated at JLCPCB, deployed outdoors, and
 streaming live data right now with no login required.
 
-**Live public dashboard: https://hydronode.tech/stations/public/004dd7e7-5c27-4de0-bff5-24116f721658**
+**Live public dashboard: https://hydronode.tech/stations/public/0f1df7db-473a-45fd-a4a0-1dfb69802d19**
 
 | | |
 |---|---|
-| **Status** | Built, assembled, deployed, field-tested. Live data flowing today |
+| **Status** | Revision 2 (PCB 1.1, firmware 2.2.0) in the field since October 2026 without problems. Live data flowing today |
 | **Design tool** | 100 percent EasyEDA Pro, schematic and 4-layer PCB |
-| **Fabrication** | JLCPCB, including SMT assembly |
+| **Fabrication** | JLCPCB, including SMT assembly, 117 parts on one side |
 | **Radio** | LoRaWAN Class A, EU868, Helium network, Semtech LoRa Basics Modem |
 | **Measurement cycle** | 3 minutes, adjustable over the air from 30 to 3600 seconds |
 | **Battery life, measured** | About 24 days on a 1200 mAh LiPo with zero solar input |
@@ -92,10 +92,11 @@ The MCU is in STOP2 for essentially all of that time.
 
 ### 2.3 Buck-boost instead of an LDO
 
-Two **TPS63900** buck-boost converters supply the board. The primary rail holds
+Three **TPS63900** buck-boost converters supply the board. The primary rail holds
 3.3 V across the entire battery curve from 2.5 V to 4.2 V and is always on. The
-secondary rail produces 5 V for the SPS30 and is switched off entirely by a
-GPIO when the particulate sensor is not measuring.
+second produces 5 V for the SPS30, the third a switchable 3.3 V rail for
+external sensors. Both have their own enable pin. Firmware 2.x keeps the 5 V rail
+on and puts the SPS30 to sleep over I2C between measurements.
 
 Two consequences matter. Sensor accuracy and radio output power stay constant
 regardless of battery state, where an LDO-based node degrades slowly as the cell
@@ -119,8 +120,12 @@ the air. The firmware accepts LoRaWAN downlink commands on fPort 2.
 |---|---|
 | `10 HH LL` | Set the transmit interval in seconds, 30 to 3600, persisted to flash |
 | `11` | Trigger an SPS30 fan-cleaning cycle |
-| `12` | Request boot, reset and sensor diagnostics on fPort 5 |
+| `12` | Status report: open problems and firmware version on fPort 99, settings on fPort 6 |
+| `14 …` | Set the interval and all four battery thresholds in one command |
 | `FF` | Software reset |
+
+Every command is acknowledged on fPort 99 with its result, and faults, restarts
+and rejoins are reported there too, so the backend sees what the station sees.
 
 Combined with the transactional NVM layer, a station can be re-tuned, diagnosed
 and recovered without anyone climbing to it. The SPS30 additionally cleans
@@ -131,7 +136,7 @@ maintenance can never brown out the node.
 
 ## 3. What it measures
 
-> **[IMAGE 2]** Assembled PCB, top side, sensors populated, macro shot.
+> **[IMAGE 2]** `doc/assets/pcb_photo.jpg`: assembled PCB 1.1, top side.
 
 | Quantity | Sensor | I2C address | Accuracy |
 |---|---|---|---|
@@ -140,10 +145,13 @@ maintenance can never brown out the node.
 | Temperature and humidity | Sensirion **SHT45** | 0x44 | plus or minus 0.1 degrees C, plus or minus 1.0 percent RH |
 | Barometric pressure | Bosch **BMP390** | 0x77 | plus or minus 0.5 hPa absolute |
 | UV index | Lite-On **LTR390** | 0x53 | UVA and ambient light, needs a UV-transmitting window |
-| Battery state of charge | Maxim **MAX17048** | 0x36 | I2C fuel gauge, no sense resistor |
+| Battery state of charge | Maxim **MAX17048** | 0x36 | I2C fuel gauge with charge rate, no sense resistor |
+| Solar input | TI **INA226** | 0x40 | Panel voltage, current, power, energy and sunshine share, on the board |
+| Board temperature | STM32 internal sensor | | Calibrated, sent with every uplink |
+| Rain and wind, optional | Contact counters on terminal P4 | | Two counters, off by default |
 
-All six channels are live and validated in the field. This is measured
-hardware, not a bill of materials wish list.
+All channels are live and validated in the field. This is measured hardware,
+not a bill of materials wish list.
 
 > **The sensor set changed during development, and the reasoning is published.**
 > The original BME280 was replaced by SHT45 plus BMP390, which is more accurate
@@ -157,11 +165,12 @@ hardware, not a bill of materials wish list.
 
 ## 4. Hardware design
 
-> **[IMAGE 3]** EasyEDA Pro 3D render of the 4-layer PCB, top and bottom.
+> **[IMAGE 3]** `doc/assets/pcb_render.jpg` and `doc/assets/pcb_layout.png`:
+> 3D render and layout of PCB 1.1.
 
 ### 4.1 PCB
 
-Four layers, designed from scratch in EasyEDA Pro.
+Four layers, 70 x 50 mm, designed from scratch in EasyEDA Pro.
 
 **Stackup.** Top and bottom carry signal and supply traces. Inner 1 is a
 dedicated ground layer with a continuous copper pour. Inner 2 is a second signal
@@ -170,15 +179,19 @@ common-mode noise off the I2C and control lines.
 
 **RF section.** Traces are 50 ohm controlled impedance for 868 MHz. A dense
 ground via fence surrounds the balun, the RF switch, the decoupling capacitors
-and the SMA path. It ties the RF field down to the ground layer and suppresses
+and the antenna path. It ties the RF field down to the ground layer and suppresses
 coupling into the rest of the board. Keep-out zones follow the manufacturer's
 reference layout, which is the single most common omission in DIY LoRa boards.
-The antenna is external on an SMA connector.
+The antenna connects through a U.FL socket and a pigtail to an SMA bulkhead on
+the box.
 
-**Connectors.** A 2-pin JST connector with a parallel screw terminal for the
-battery. A 2-pin screw terminal for the solar panel. A 6-pin screw terminal for
-the cable running to the Stevenson screen, carrying I2C, supply and the panel
-lead. A 4-pin header for the ST-Link V2: NRST, SWDCLK, SWDIO, GND.
+**Connectors.** A 4-pin screw terminal for the solar panel and the battery, a
+JST PH socket for the cell in parallel and a slide switch to cut it. A 6-pin
+screw terminal for the cable to the Stevenson screen, carrying I2C, 3.3 V, 5 V
+and the panel lead. A second 6-pin terminal for rain and wind contact counters,
+1-Wire and a spare GPIO. A Qwiic socket for one more I2C sensor, a 4-way DIP
+switch for LEDs, debug profile and installation mode, and headers for SWD and
+the UART trace.
 
 **Test pads** are provided on the supply rails, the I2C bus and the charger CE
 pin. A board you cannot probe is a board you cannot debug.
@@ -190,20 +203,21 @@ rather than copied from a datasheet diagram.
 
 ### 4.2 Power path
 
-> **[IMAGE 4]** Enclosure open, PCB installed, wiring and solar cable gland
-> visible.
+> **[IMAGE 4]** `doc/assets/schematic.png`: the full schematic of PCB 1.1.
 
 ```
-Solar panel ──► BQ25185 ──► 1S LiPo ──► TPS63900 #1 ──► 3.3 V, always on
-6.91 V         (charge      1200 mAh   (buck-boost)     ├─► STM32WLE5 + RF
-570 mW          controller) 2.5-4.2 V                   └─► I2C sensor bus
-                                       TPS63900 #2 ──► 5 V, GPIO switched
-                                       (buck-boost)    └─► SPS30
+Solar panel ──► INA226 ──► BQ25185 ──► 1S LiPo ──► TPS63900 #1 ──► 3.3 V, always on
+6.91 V         (power     (charge,     1200 mAh   (buck-boost)     ├─► STM32WLE5 + RF
+570 mW          meter)     CE on PA2)  2.5-4.2 V                   └─► I2C sensor bus
+                                                  TPS63900 #2 ──► 5 V, enable PA9
+                                                  TPS63900 #3 ──► 3.3 V switchable, enable PA8
 ```
 
 - **BQ25185** solar charge controller. Harvests from a small panel, handles the
   full LiPo charge profile, and keeps the system running while charging.
-- **TPS63900**, two of them. Under 0.5 microamp quiescent, over 95 percent
+- **INA226** on a 68 mOhm shunt measures the panel every 8 seconds: voltage,
+  current, power, harvested energy and the share of real sunshine.
+- **TPS63900**, three of them. Under 0.5 microamp quiescent, over 95 percent
   efficiency. See section 2.3.
 - **MAX17048** fuel gauge. Real state-of-charge telemetry is sent with every
   packet, so an operator can see a node's energy budget remotely instead of
@@ -218,8 +232,9 @@ overcast days in a row will drain it.
 
 ### 4.3 Measured power budget, and one unsolved problem
 
-These are PPK2 measurements on the actual custom PCB, not datasheet arithmetic.
-They are published in full, including the part that does not look good yet.
+These are PPK2 measurements on the revision 1 PCB, not datasheet arithmetic.
+They are published in full, including the part that does not look good yet. A
+matched measurement on revision 2 is still to come.
 
 | Source | Interval | Extra charge per event | Events per day | mC per day |
 |---|---|---|---|---|
@@ -252,7 +267,7 @@ Design decisions that are proven and unaffected by the above:
 | SF7 with adaptive data rate | Minimises on-air time, the largest per-event energy cost |
 | Buck-boost across 2.5 to 4.2 V | No LDO dropout losses, battery used to its last usable volt |
 | Staggered pre-wakeup, section 2.2 | MCU sleeps through slow-sensor settling |
-| 5 V rail switched off by GPIO | The SPS30 draws nothing between measurements |
+| SPS30 asleep over I2C between measurements | No fan start-up for every reading on a switched rail |
 | 3 minute cycle, adjustable over the air | Time resolution tunable per deployment without reflashing |
 
 Solar harvesting is designed to keep the node online indefinitely. Energy
@@ -263,7 +278,8 @@ complete.
 
 ## 5. Firmware and data pipeline
 
-> **[IMAGE 5]** Live web dashboard and the iOS app side by side.
+> **[IMAGE 5]** `doc/assets/station_dashboard.png`: the public dashboard of the
+> station, https://hydronode.tech/stations/public/0f1df7db-473a-45fd-a4a0-1dfb69802d19
 
 Measurement cycle, 3 minutes, adjustable over the air:
 
@@ -290,7 +306,11 @@ STOP2 sleep ──► pre-wake SPS30 (T-16.5 s) ──► SCD41 stabilisation sh
   itself in the field.
 - **Battery policy with hysteresis.** Below 3500 mV the interval doubles. Below
   3300 mV the node cancels radio and sensor work and checks the voltage every
-  60 seconds until it recovers.
+  60 seconds until it recovers. Two readings below 3200 mV put it into Standby
+  with an hourly wake-up. All four thresholds can be changed by downlink.
+- **Faults reach the backend.** Missing sensors, read errors, supply states,
+  rejoins and every restart with its reason go out on fPort 99. A daily link
+  check triggers a rejoin after three silent days.
 
 **A real bug, found by a host-side test.** The uplink alarm overflowed
 reproducibly after 49.71 days, which is 2^32 milliseconds. Firmware 1.6 fixes
@@ -306,7 +326,7 @@ the whole pipeline reproducible by anyone running their own server.
 Network server ──HTTPS webhook──► HydroNode API ──► Kafka pipeline ──► PostgreSQL
 Helium, ChirpStack v4 or TTN                        validation             │
                                                                            ▼
-                                                   public dashboard + iOS app
+                                    public dashboard, iOS and Android apps
 ```
 
 Automated anomaly detection runs on the incoming stream and flags implausible
@@ -319,13 +339,13 @@ instead. Nothing here is locked to my infrastructure.
 
 ## 6. Enclosure
 
-> **[IMAGE 6]** 3D-printed Stevenson screen, close-up of the stacked louvers.
+> **[IMAGE 6]** `doc/assets/stevenson_screen.png`: printed louver.
 >
-> **[IMAGE 7]** CAD render of the Stevenson screen and the PCB housing.
+> **[IMAGE 7]** `doc/assets/stevenson_render.png`: CAD render of the Stevenson screen.
 
 A sealed printed housing for the electronics, plus a 3D-printed Stevenson screen
-for the sensor head, designed in Fusion 360 and printed in white UV-resistant
-ASA.
+for the sensor head, designed in Fusion 360 and printed in light-coloured,
+UV-resistant ASA.
 
 This is not decoration. Stacked louvers block direct sun and driving rain while
 air circulates freely. Without it the housing heats up in sunlight and the
@@ -357,23 +377,23 @@ FDM printer.
 Open-source hardware is only useful if the failures are published too.
 Otherwise everyone repeats them.
 
-Two faults were found on the first fabricated board. Both are fixed in the
-published design.
+Two faults were found on the first fabricated board. Both are fixed in
+revision 2 (PCB 1.1), which has been running in the field since October 2026.
 
 **1. TPS63900 regulator section.** A wiring bug in the buck-boost section. The
 root cause was identified and corrected together with an experienced power
 electronics engineer, and the corrected design drops into the same board
-outline. In the meantime the deployed station runs on a deliberate workaround:
-the same TPS63900 on a breakout board plugged into the PCB headers. Efficiency
-is identical and the measurements are unaffected, which is why live data has
-been flowing throughout.
+outline. Until revision 2 arrived, the first station ran on a deliberate
+workaround: the same TPS63900 on a breakout board plugged into the PCB headers.
+Efficiency was identical and the measurements unaffected, which is why live data
+kept flowing throughout.
 
 **2. BQ25185 charger CE pin.** The charger has an internal 6 hour safety
 timeout. If CE is not driven by an MCU GPIO, the firmware cannot reset that
 timeout and charging stops silently after six hours. On a solar node that is
 fatal, and it would have taken weeks of confusing field data to diagnose. The
-corrected design routes CE to a GPIO that the firmware pulses. On boards already
-fabricated, the pin has to be hand-soldered to the GPIO.
+corrected design routes CE to PA2, and the firmware pulses it every two hours.
+On revision 1 boards the pin has to be hand-soldered to a GPIO.
 
 **3. The 1.1 mA baseline, still open.** See section 4.3. Not solved, published
 anyway.
@@ -401,9 +421,11 @@ required, because EasyEDA runs in the browser.
    fail.
 4. **Order the parts.** The bill of materials on this page carries LCSC part
    numbers and can be ordered directly. Populate only the sensors you need.
-5. **Source the rest.** Solar panel, 1S LiPo, 868 MHz SMA antenna, 6-core cable,
+5. **Source the rest.** Solar panel, 1S LiPo, 868 MHz SMA antenna with a U.FL
+   pigtail, 6-core cable,
    waterproof cable gland, UV window material, ST-Link V2, USB to UART adapter.
-6. **Print the enclosure.** Both `.3mf` files are attached. White ASA, not PLA.
+6. **Print the enclosure.** Both `.3mf` files are attached. Light-coloured ASA,
+   not PLA.
 7. **Build and flash the firmware.** The Device EUI is derived automatically
    from the STM32 unique ID and printed over the debug UART on boot. You only
    register that EUI with your network server and set your own Join EUI and App
@@ -439,7 +461,7 @@ the reason the architecture looks the way it does.
   consumption over the device lifetime is none.
 - **Energy budget as a first-class constraint.** Every architectural choice,
   from the single-chip radio to the buck-boost converters, the staggered
-  pre-wakeup and the switched 5 V rail, exists to keep the harvesting panel
+  pre-wakeup and the sensor sleep states, exists to keep the harvesting panel
   small. Less silicon, less material, less embodied carbon than a node that
   compensates for a lazy power budget with a bigger panel. The remaining 1.1 mA
   baseline in section 4.3 is the last piece of that argument still to be earned,
@@ -483,7 +505,8 @@ projects.
 **Attached to this project:**
 
 - Full EasyEDA Pro schematic and 4-layer PCB, forkable in one click, with
-  Gerbers and pick-and-place generated straight from the editor
+  Gerbers and pick-and-place generated straight from the editor (the same files
+  are in the repository under `hardware/pcb-1.1/`)
 - Bill of materials with LCSC part numbers, orderable directly
 - `.3mf` Stevenson screen for the sensor head
 - `.3mf` housing for the PCB
@@ -506,8 +529,9 @@ Honest status of what is not finished.
 
 - **The 1.1 mA baseline**, section 4.3. The highest-impact open task. Suspects
   identified, root cause not yet proven. Help is genuinely welcome.
-- **Revision 2 boards** with the corrected TPS63900 section and the routed
-  BQ25185 CE pin, going into fabrication.
+- **Revision 2 is done.** PCB 1.1 with the corrected TPS63900 section, the
+  routed BQ25185 CE pin and the INA226 solar meter has been in the field since
+  October 2026.
 - **Solar autonomy verification.** Energy balance logging through a full
   seasonal cycle is running now. No autonomy claim will be published before
   matched PPK2 measurements support it.
@@ -537,4 +561,4 @@ accessible to students and hobbyists.
 ---
 
 **Build it. Deploy it. Fork it.**
-Live data is flowing at https://hydronode.tech
+Live data is flowing at https://hydronode.tech/stations/public/0f1df7db-473a-45fd-a4a0-1dfb69802d19

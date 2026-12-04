@@ -46,6 +46,15 @@
 #include "max17048.h"
 #include "i2c.h"
 #include "nvm_store.h"
+#include "link_check.h"
+#include "ina226.h"
+#include "solar.h"
+#include "payload.h"
+#include "pulse_counter.h"
+#include "fault_report.h"
+#include "standby.h"
+#include "device_settings.h"
+#include "led.h"
 /* USER CODE END Includes */
 
 /* External variables ---------------------------------------------------------*/
@@ -81,6 +90,19 @@ typedef struct
   uint32_t magic;
   uint32_t tx_dutycycle_s;
 } app_config_t;
+
+/**
+  * @brief Config area in the NVM snapshot: the 2.0 interval record, kept so a
+  *        downgrade still finds its interval, then the 2.1 device settings
+  *        (device_settings.h). Both go to flash in one write.
+  */
+typedef struct
+{
+  app_config_t legacy;
+  uint8_t settings[SETTINGS_RECORD_LEN];
+} app_store_t;
+_Static_assert(NVM_CONFIG_OFFSET + sizeof(app_store_t) <= NVM_PAYLOAD_BYTES,
+               "config area must fit the NVM payload");
 /* USER CODE END PTD */
 
 /* Private define ------------------------------------------------------------*/
@@ -124,11 +146,27 @@ typedef struct
 #define RX_CMD_PORT                      LORAWAN_USER_APP_PORT
 #define RX_CMD_TRIGGER_SPS30_CLEANING    0x11U
 #define RX_CMD_SET_TX_INTERVAL           0x10U
+#define RX_CMD_STATUS_REPORT             0x12U
 #define RX_CMD_SOFTWARE_RESET            0xFFU
 
-#define TX_PORT_ENV_BASE                 2U
-#define TX_PORT_ENV_EXTENDED             3U
-#define TX_PORT_ENV_FULL                 4U
+/**
+  * @brief Fault and event frames (TD_2_0_15)
+  */
+#define TX_PORT_FAULTS                   99U
+
+/**
+  * @brief Installation mode (DIP 4, TD_2_0_19)
+  */
+#define INSTALL_DURATION_S               1800U
+#define INSTALL_INTERVAL_S               60U
+#define INSTALL_LINKCHECK_EVERY          3U
+#define INSTALL_LINKCHECK_MAX            10U   /* TTN fair use: 10 downlinks a day */
+
+/**
+  * @brief LED1 start phase (TD_2_0_20): join attempts, join, first uplink
+  */
+#define LED_START_PHASE_S                1800U
+
 
 /* Application config shares the transactional NVM snapshots. */
 #define APP_CONFIG_MAGIC                 (0x484E4331UL)   /* "HNC1" - HydroNode Config v1 */
@@ -208,11 +246,17 @@ typedef struct
   * @brief  LoRa End Node send request
   */
 static void SendTxData(uint8_t port);
+static void ScheduleNextRound(void);
+static void BuildBlock(payload_block_t *block);
+static void CommitBlock(const payload_block_t *block);
 static void ProcessSensorEvents(void);
 static void ServicePower(void);
 static void ServiceJoin(void);
 static void ReadBattery(void);
 static void StopSensorTimers(void);
+static void ReportPower(void);
+static void ReportNvm(void);
+static bool SendFaultFrame(void);
 static void processRxData(const uint8_t *payload, uint8_t size, const smtc_modem_dl_metadata_t *metadata);
 
 #if defined (LOW_POWER_DISABLE) && (LOW_POWER_DISABLE == 0)
@@ -309,6 +353,17 @@ static void OnSps30TimerEvent(void *context);
 static void OnSps30CleanupTimerEvent(void *context);
 
 /**
+  * @brief  Solar sampling timer callback (every SOLAR_SAMPLE_S)
+  * @param  context ptr
+  */
+static void OnSolarTimerEvent(void *context);
+
+/**
+  * @brief  One solar sample: INA226 and the PB2 divider into the block statistics
+  */
+static void SampleSolar(void);
+
+/**
   * @brief  Charger CE timer callback: re-enables charging after the CE pulse
   * @param  context ptr
   */
@@ -327,16 +382,22 @@ static void ChargerSafetyTimerReset(void);
 static void OnChargerSafetyTimerEvent(void *context);
 
 /**
-  * @brief  Load persistent app config from flash into RAM (falls back to defaults if invalid)
+  * @brief  Load interval and thresholds from NVM (defaults, or the 2.0 interval, if none stored)
   */
-static void AppConfig_Load(void);
+static void Settings_Load(void);
 
 /**
-  * @brief  Persist the TX duty cycle to flash
-  * @param  dutycycle_s  duty cycle in seconds (assumed already range-validated)
+  * @brief  Persist interval and thresholds (assumed already validated)
   * @retval true on success, false on flash write error
   */
-static bool AppConfig_SaveTxDutycycle(uint32_t dutycycle_s);
+static bool Settings_Save(const device_settings_t *next);
+
+/**
+  * @brief  Use new settings at once: interval from this moment, thresholds from the next reading
+  */
+static void Settings_Apply(const device_settings_t *next);
+
+static bool SendSettingsReport(void);
 
 /* USER CODE END PFP */
 
@@ -378,11 +439,6 @@ static uint8_t                  tx_counter    = 0U;
  * @brief Last SPS30 fan cleaning timestamp
  */
 static uint32_t                 last_sps30_clean_timestamp = 0U;
-
-/**
-  * @brief  Flag for button status
-  */
-static volatile bool user_button_is_press = false;
 
 /**
   * @brief LoRaWAN Certification Mode
@@ -472,12 +528,24 @@ static UTIL_TIMER_Object_t ChargerCeTimer;
 static UTIL_TIMER_Object_t ChargerSafetyTimer;
 
 /**
+  * @brief Periodic solar sampling timer; posts EVENT_SOLAR only
+  */
+static UTIL_TIMER_Object_t SolarTimer;
+
+/**
   * @brief Active TX duty cycle in seconds. Defaults to APP_TX_DUTYCYCLE, overridden by a
   *        flash-stored value at boot and by the downlink SET_TX_INTERVAL command at runtime.
   */
 static uint32_t tx_dutycycle_s = APP_TX_DUTYCYCLE;
 
-enum { EVENT_SCD_START=1U, EVENT_SCD_RESTART=2U, EVENT_SPS_START=4U, EVENT_SPS_STOP=8U };
+/* Interval and thresholds in effect (firmware 2.1), and their fPort 6 report:
+ * after the join, after every 0x14/0x10 (accepted or not), else daily. */
+static device_settings_t settings;
+static bool settings_from_nvm;
+static bool settings_report_due;
+static uint32_t settings_reported_at;
+
+enum { EVENT_SCD_START=1U, EVENT_SCD_RESTART=2U, EVENT_SPS_START=4U, EVENT_SPS_STOP=8U, EVENT_SOLAR=16U };
 static volatile uint32_t sensor_events;
 static power_policy_t power_policy;
 static sensor_t battery_sample;
@@ -487,11 +555,24 @@ static uint32_t join_started_at, next_join_at, join_backoff_s = 300U;
 static bool join_attempt_active;
 static uint32_t tx_queued_at;
 static bool tx_pending;
-static uint16_t tx_failures, sensor_failures;
-static uint16_t last_valid_sensors;
 static uint8_t failed_uplinks;
 static bool shutdown_pending;
 static uint32_t next_measurement_at;
+static link_check_t link_check;
+static bool rejoin_requested;
+/* Solar statistics since the last block the modem accepted. */
+static solar_acc_t solar_acc;
+/* One fPort 99 frame may follow each accepted regular uplink. */
+static bool fault_frame_due;
+static uint16_t tx_not_sent, tx_rejected;
+static uint8_t nvm_errors_reported;
+static bool solar_bus_recovered;
+static bool install_requested, install_started, install_check_due, install_check_pending;
+static uint32_t install_until;
+static uint8_t install_uplinks, install_checks;
+static bool led_start_phase = true;
+/* Power mode the current round's pre-measurements were planned with. */
+static power_mode_t planned_mode;
 
 /* USER CODE END PV */
 
@@ -514,6 +595,18 @@ void LoRaWAN_Init(void)
   /* USER CODE END LoRaWAN_Init_LV */
 
   /* USER CODE BEGIN LoRaWAN_Init_1 */
+  /* Boot report, first in the fPort 99 queue so it leaves in the first
+   * frame after the join: restart reason and reset flags, version, and a
+   * LSE that needed the second attempt. */
+  Fault_Event(FAULT_CODE(FAULT_CAT_SYSTEM, FAULT_SYS_BOOT),
+              (uint16_t)(((Runtime_LastFault() & 0xFFU) << 8) | Fault_CompressResetFlags(Runtime_ResetFlags())));
+  Fault_Event(FAULT_CODE(FAULT_CAT_SYSTEM, FAULT_SYS_VERSION),
+              (uint16_t)((APP_VERSION_MAIN << 8) | APP_VERSION_SUB1));
+  if (SystemClock_LseAttempts() > 1U)
+    Fault_Event(FAULT_CODE(FAULT_CAT_SYSTEM, FAULT_SYS_LSE_RETRY), SystemClock_LseAttempts());
+  /* Every boot while the option byte is missing: no Standby possible. */
+  if (!Standby_IwdgReady())
+    Fault_Event(FAULT_CODE(FAULT_CAT_SYSTEM, FAULT_SYS_NO_IWDG_STDBY), 0U);
 
   APP_LOG(TS_OFF, VLEVEL_M, "LoRaWAN End Node LBM\r\n");
   /* Get LoRaWAN APP version*/
@@ -566,6 +659,11 @@ void LoRaWAN_Init(void)
   UTIL_TIMER_Create(&ChargerSafetyTimer, BQ25185_SAFETY_RESET_INTERVAL_MS, UTIL_TIMER_PERIODIC, OnChargerSafetyTimerEvent, NULL);
   UTIL_TIMER_Start(&ChargerSafetyTimer);
 
+  /* Solar input: 8 s samples in NORMAL and SAVE (TD_2_2_1). */
+  UTIL_TIMER_Create(&SolarTimer, SOLAR_SAMPLE_S * 1000U, UTIL_TIMER_PERIODIC, OnSolarTimerEvent, NULL);
+  UTIL_TIMER_Start(&SolarTimer);
+  Solar_Reset(&solar_acc);
+
   /* USER CODE END LoRaWAN_Init_1 */
 
   /* Both snapshots unreadable on a migrated device is a condition stored in
@@ -578,16 +676,45 @@ void LoRaWAN_Init(void)
 #if defined (LOW_POWER_DISABLE) && (LOW_POWER_DISABLE == 0)
   UTIL_TIMER_Create(&SleepTimer, LED_PERIOD_TIME, UTIL_TIMER_ONESHOT, OnSleepTimerEvent, NULL);
 #endif /* (LOW_POWER_DISABLE) && (LOW_POWER_DISABLE == 0) */
-  AppConfig_Load();
+  Settings_Load();
   (void)MAX17048_Init();
   (void)EnvSensors_Read(&battery_sample, SENSOR_FLAG_ONLY_BATTERY);
-  PowerPolicy_Init(&power_policy, battery_sample.battery_voltage,
+  PowerPolicy_Init(&power_policy, &settings.th, battery_sample.battery_voltage,
                    (battery_sample.valid & SENSOR_VALID_BATTERY) != 0U);
+  planned_mode = power_policy.mode;
   battery_checked_at = SysTimeGetMcuTime().Seconds;
+  ReportPower();
+  ReportNvm();
+}
+
+void LoRaWAN_EnableInstallMode(void)
+{
+  install_requested = true;
+}
+
+/* LED1 start phase: short flash per join attempt, double flash on the
+ * join, one flash for the first uplink, then dark; dark after 30 min at the
+ * latest, joined or not. */
+static void StartPhaseFlash(uint8_t count, uint16_t on_ms, bool last)
+{
+  if (!led_start_phase) return;
+  if (SysTimeGetMcuTime().Seconds >= LED_START_PHASE_S)
+  {
+    led_start_phase = false;
+    return;
+  }
+  Led_Flash(LED_1, count, on_ms, 200U);
+  if (last) led_start_phase = false;
+}
+
+static bool Installing(void)
+{
+  return install_started && (int32_t)(SysTimeGetMcuTime().Seconds - install_until) < 0;
 }
 
 void LoRaWAN_Process(void)
 {
+  Fault_Tick(SysTimeGetMcuTime().Seconds);
   ServicePower();
   uint32_t sleep_time_ms = RUNTIME_MAX_SLEEP_MS;
   if (power_policy.mode != POWER_RECOVERY)
@@ -615,7 +742,12 @@ void LoRaWAN_Process(void)
   }
   else
   {
-    /* Expected dormancy is progress too; no radio or heavy sensor startup. */
+    /* Expected dormancy is progress too; no radio or heavy sensor startup.
+     * No solar sampling either; the INA226 stays powered down. */
+    uint32_t primask = __get_PRIMASK();
+    __disable_irq();
+    sensor_events &= ~(uint32_t)EVENT_SOLAR;
+    __set_PRIMASK(primask);
     Runtime_ExpectProgress(POWER_CHECK_S + 120U);
   }
   if (sleep_time_ms > RUNTIME_MAX_SLEEP_MS) sleep_time_ms = RUNTIME_MAX_SLEEP_MS;
@@ -641,6 +773,62 @@ static void ReadBattery(void)
   PowerPolicy_Update(&power_policy, battery_sample.battery_voltage,
                      (battery_sample.valid & SENSOR_VALID_BATTERY) != 0U,
                      battery_checked_at);
+  ReportPower();
+}
+
+/* Supply states on fPort 99: SAVE 0x0320, RECOVERY 0x0321 and three invalid
+ * readings 0x0323, each on entry and on exit, with the battery voltage. */
+static void ReportPower(void)
+{
+  uint16_t mv = (battery_sample.valid & SENSOR_VALID_BATTERY) ? battery_sample.battery_voltage : 0xFFFFU;
+  Fault_SetState(FAULT_CODE(FAULT_CAT_SUPPLY, FAULT_SUPPLY_SAVE), power_policy.mode == POWER_SAVE, mv);
+  Fault_SetState(FAULT_CODE(FAULT_CAT_SUPPLY, FAULT_SUPPLY_RECOVERY), power_policy.mode == POWER_RECOVERY, mv);
+  Fault_SetState(FAULT_CODE(FAULT_CAT_SUPPLY, FAULT_SUPPLY_INVALID), power_policy.failures >= 3U, mv);
+}
+
+static void ReportNvm(void)
+{
+  uint8_t errors = Runtime_NvmErrorCount();
+  if (errors == nvm_errors_reported) return;
+  nvm_errors_reported = errors;
+  Fault_Event(FAULT_CODE(FAULT_CAT_SYSTEM, FAULT_SYS_NVM), Runtime_LastNvmError());
+}
+
+/* True when a frame went to the modem. */
+static bool SendFaultFrame(void)
+{
+  uint8_t frame[FAULT_FRAME_MAX_LEN];
+  uint8_t n = Fault_BuildFrame(frame);
+  if (n == 0U) return false;
+  /* Unconfirmed; rejected (duty cycle) means the entries wait a round. */
+  if (smtc_modem_request_uplink(STACK_ID, TX_PORT_FAULTS, false, frame, n) != SMTC_MODEM_RC_OK)
+    return false;
+  Fault_FrameAccepted();
+  return true;
+}
+
+/* The settings report on fPort 6. Its own unconfirmed uplink right after a
+ * regular one, never in RECOVERY; a rejected request stays due. True when the
+ * modem took it. */
+static bool SendSettingsReport(void)
+{
+  if (power_policy.mode == POWER_RECOVERY) return false;
+  settings_report_info_t info = {
+    .fw_major = APP_VERSION_MAIN,
+    .fw_minor = APP_VERSION_SUB1,
+    .hardware = BOARD_HW_REV,
+    .mode = power_policy.mode,
+    .flags = (uint16_t)((Standby_IwdgReady() ? SETTINGS_FLAG_IWDG_STDBY : 0U) |
+                        (settings_from_nvm ? SETTINGS_FLAG_FROM_NVM : 0U) |
+                        (PULSE_COUNTERS_ENABLED ? SETTINGS_FLAG_PULSE : 0U)),
+  };
+  uint8_t report[SETTINGS_REPORT_LEN];
+  DeviceSettings_BuildReport(&settings, &info, report);
+  if (smtc_modem_request_uplink(STACK_ID, SETTINGS_REPORT_PORT, false, report, sizeof report) != SMTC_MODEM_RC_OK)
+    return false;
+  settings_report_due = false;
+  settings_reported_at = SysTimeGetMcuTime().Seconds;
+  return true;
 }
 
 static void StopSensorTimers(void)
@@ -683,6 +871,10 @@ static void ServicePower(void)
     }
     sensors_started = false;
     recovery_stopped = true;
+    /* Deep discharge: Standby with an hourly RTC wake-up, once the sensors
+     * are asleep and only when the IWDG stops in Standby (0x0544 otherwise). */
+    if (power_policy.standby && !shutdown_pending && Standby_IwdgReady())
+      Standby_Enter(power_policy.th.resume);
   }
   else recovery_stopped = false;
 }
@@ -691,6 +883,19 @@ static void ServiceJoin(void)
 {
   if (!credentials_ready || power_policy.mode == POWER_RECOVERY) return;
   uint32_t now = SysTimeGetMcuTime().Seconds;
+  if (rejoin_requested)
+  {
+    /* Three days without LinkCheckAns: the server context or the gateway is
+     * gone. Leave and rejoin; the JOINED event restarts the uplink cycle. */
+    rejoin_requested = false;
+    StopSensorTimers();
+    (void)smtc_modem_alarm_clear_timer();
+    (void)smtc_modem_leave_network(STACK_ID);
+    tx_pending = false;
+    join_attempt_active = false;
+    join_backoff_s = 300U;
+    next_join_at = now;
+  }
   smtc_modem_status_mask_t status = 0;
   if (smtc_modem_get_status(STACK_ID, &status) != SMTC_MODEM_RC_OK) return;
   if (status & SMTC_MODEM_STATUS_JOINED)
@@ -713,6 +918,7 @@ static void ServiceJoin(void)
   if ((int32_t)(now - next_join_at) < 0) return;
   if (smtc_modem_join_network(STACK_ID) == SMTC_MODEM_RC_OK)
   {
+    StartPhaseFlash(1U, 50U, false);
     join_attempt_active = true;
     join_started_at = now;
     Runtime_ExpectProgress(600U);
@@ -727,6 +933,11 @@ static void ProcessSensorEvents(void)
   uint32_t pending = sensor_events;
   sensor_events = 0U;
   __set_PRIMASK(primask);
+  if (pending & EVENT_SOLAR)
+  {
+    pending &= ~(uint32_t)EVENT_SOLAR;
+    if (power_policy.mode != POWER_RECOVERY) SampleSolar();
+  }
   if (!pending) return;
   ReadBattery();
   ServicePower();
@@ -745,13 +956,11 @@ static void ProcessSensorEvents(void)
     result |= EnvSensors_StartPreMeasurement(SENSOR_FLAG_CO2);
   if (SCD41_ENABLED && (pending & EVENT_SCD_RESTART))
     result |= EnvSensors_RestartPreMeasurement(SENSOR_FLAG_CO2);
-  if (pending & EVENT_SPS_START)
+  /* The PM measurement (1.6 C each) runs in NORMAL only. */
+  if ((pending & EVENT_SPS_START) && power_policy.mode == POWER_NORMAL)
     result |= EnvSensors_StartPreMeasurement(SENSOR_FLAG_SPS30);
   if (result != 0)
-  {
-    if (sensor_failures != UINT16_MAX) sensor_failures++;
     (void)I2C2_RecoverBus();
-  }
 }
 
 static void SystemReset(void)
@@ -897,6 +1106,20 @@ static void EventCallback(void)
         //   HAL_GPIO_WritePin(LED3_GPIO_Port, LED3_Pin, GPIO_PIN_RESET); /* LED_RED */
         // }
         /* USER CODE END EventCallback_1 */
+        StartPhaseFlash(2U, 100U, false);
+        /* The backend learns the values after every join, behind the boot frame. */
+        settings_report_due = true;
+        /* Static node: let the network server drive the data rate. */
+        ASSERT_SMTC_MODEM_RC(smtc_modem_adr_set_profile(STACK_ID, SMTC_MODEM_ADR_PROFILE_NETWORK_CONTROLLED, NULL));
+        {
+          uint8_t days = LinkCheck_Joined(&link_check, SysTimeGetMcuTime().Seconds);
+          if (days != 0U) Fault_Event(FAULT_CODE(FAULT_CAT_RADIO, FAULT_RADIO_REJOIN), days);
+          if (install_requested && !install_started)
+          {
+            install_started = true;
+            install_until = SysTimeGetMcuTime().Seconds + INSTALL_DURATION_S;
+          }
+        }
         if (CertMode == false)
         {
           /* Send first periodical uplink */
@@ -906,9 +1129,49 @@ static void EventCallback(void)
 
       case SMTC_MODEM_EVENT_TXDONE:
         tx_pending = false;
+        if (current_event.event_data.txdone.status == SMTC_MODEM_EVENT_TXDONE_NOT_SENT)
+        {
+          if (tx_not_sent != UINT16_MAX) tx_not_sent++;
+          Fault_Count(FAULT_CODE(FAULT_CAT_RADIO, FAULT_RADIO_TX_FAILED));
+        }
+        /* At most one extra uplink per TXDONE: the fault frame first, the
+         * settings report with the TXDONE that follows it. */
+        {
+          bool sent_extra = false;
+          if (fault_frame_due)
+          {
+            fault_frame_due = false;
+            /* Urgent entries now, the rest at most hourly (fault_report.h). */
+            if (Fault_FrameDue()) sent_extra = SendFaultFrame();
+          }
+          if ((uint32_t)(SysTimeGetMcuTime().Seconds - settings_reported_at) >= SETTINGS_REPORT_PERIOD_S)
+            settings_report_due = true;
+          if (!sent_extra && settings_report_due &&
+              current_event.event_data.txdone.status != SMTC_MODEM_EVENT_TXDONE_NOT_SENT)
+            (void)SendSettingsReport();
+        }
+        if (install_check_due)
+        {
+          install_check_due = false;
+          if (smtc_modem_trig_lorawan_mac_request(STACK_ID, SMTC_MODEM_LORAWAN_MAC_REQ_LINK_CHECK) == SMTC_MODEM_RC_OK)
+          {
+            install_checks++;
+            install_check_pending = true;
+          }
+        }
+        if (LinkCheck_Due(&link_check, SysTimeGetMcuTime().Seconds) &&
+            smtc_modem_trig_lorawan_mac_request(STACK_ID, SMTC_MODEM_LORAWAN_MAC_REQ_LINK_CHECK) == SMTC_MODEM_RC_OK)
+        {
+          /* LBM sends the request as its own MAC-only uplink. */
+          LinkCheck_Requested(&link_check, SysTimeGetMcuTime().Seconds);
+        }
         APP_LOG(TS_OFF, VLEVEL_M,  "Event received: TXDONE\r\n");
         APP_LOG(TS_OFF, VLEVEL_H,  "Transmission done \r\n");
         smtc_modem_get_status(STACK_ID, &status_mask);
+        /* First uplink after the join went out: last flash of the start phase. */
+        if ((status_mask & SMTC_MODEM_STATUS_JOINED) &&
+            current_event.event_data.txdone.status != SMTC_MODEM_EVENT_TXDONE_NOT_SENT)
+          StartPhaseFlash(1U, 50U, true);
         /* USER CODE BEGIN EventCallback_2 */
         /* Check if the device has already joined a network */
         // if ((JoinLedTimer.IsRunning) && (status_mask & SMTC_MODEM_STATUS_JOINED) == SMTC_MODEM_STATUS_JOINED)
@@ -946,6 +1209,8 @@ static void EventCallback(void)
 
       case SMTC_MODEM_EVENT_JOINFAIL:
         APP_LOG(TS_OFF, VLEVEL_M,  "Event received: JOINFAIL\r\n");
+        /* LBM retries on its own: each failed attempt marks the next one. */
+        StartPhaseFlash(1U, 50U, false);
         smtc_modem_get_status(STACK_ID, &status_mask);
         /* USER CODE BEGIN EventCallback_4 */
         /* Check if the device has already joined a network */
@@ -961,8 +1226,28 @@ static void EventCallback(void)
         break;
 
       case SMTC_MODEM_EVENT_LINK_CHECK:
+      {
         APP_LOG(TS_OFF, VLEVEL_M,  "Event received: LINK_CHECK\r\n");
+        bool answered = current_event.event_data.link_check.status == SMTC_MODEM_EVENT_MAC_REQUEST_ANSWERED;
+        if (install_check_pending)
+        {
+          /* Installation: one flash per gateway (max 5), one long flash for
+           * no answer. Unanswered installation checks are no silent day. */
+          uint8_t margin = 0U, gateways = 0U;
+          install_check_pending = false;
+          if (answered && smtc_modem_get_lorawan_link_check_data(STACK_ID, &margin, &gateways) == SMTC_MODEM_RC_OK &&
+              gateways > 0U)
+            Led_Flash(LED_1, gateways > 5U ? 5U : gateways, 150U, 350U);
+          else
+            Led_Flash(LED_1, 1U, 1000U, 0U);
+          if (!answered) break;
+        }
+        if (LinkCheck_Result(&link_check, answered))
+        {
+          rejoin_requested = true;
+        }
         break;
+      }
 
       case SMTC_MODEM_EVENT_CLASS_B_PING_SLOT_INFO:
         APP_LOG(TS_OFF, VLEVEL_M,  "Event received: CLASS_B_PING_SLOT_INFO\r\n");
@@ -1046,43 +1331,34 @@ static void EventCallback(void)
 
 /* USER CODE BEGIN PB_Callbacks */
 
-void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)
-{
-  switch (GPIO_Pin)
-  {
-    case  BUT1_Pin:
-      /* Note: when "EventType == TX_ON_TIMER" this GPIO is not initialized */
-      if (EventType == TX_ON_EVENT)
-      {
-        static uint32_t last_press_timestamp_ms = 0;
-
-        /* Debounce the button press, avoid multiple triggers */
-        if ((int32_t)(SysTimeToMs(SysTimeGet()) - last_press_timestamp_ms) > 500)
-        {
-          last_press_timestamp_ms = SysTimeToMs(SysTimeGet());
-          user_button_is_press    = true;
-        }
-      }
-      break;
-    default:
-      break;
-  }
-}
-
-
 /* USER CODE END PB_Callbacks */
 
-static void append_u16_be(uint8_t *buffer, uint8_t *index, uint16_t value)
+static void BuildBlock(payload_block_t *block)
 {
-  buffer[*index] = (uint8_t)((value >> 8) & 0xFFU);
-  (*index)++;
-  buffer[*index] = (uint8_t)(value & 0xFFU);
-  (*index)++;
+  solar_block_t solar;
+  MAX17048_Gauge_t gauge;
+
+  Solar_Block(&solar_acc, &solar);
+  block->solar_mv = solar.v_mv;
+  block->solar_01ma = solar.i_01ma;
+  block->solar_mw = solar.p_mw;
+  block->solar_01mwh = solar.e_01mwh;
+  block->sun_ratio = solar.sun_ratio;
+  /* Also re-acknowledges a pending MAX17048 alert; sentinels on failure. */
+  (void)MAX17048_ReadGauge(&gauge);
+  block->soc_x100 = gauge.soc_x100;
+  /* Mean of the 8 s samples; the snapshot only when the block has none. */
+  block->crate_x100 = (solar.crate_x100 != SOLAR_CRATE_MISSING) ? solar.crate_x100 : gauge.crate_x100;
+  bool temperature_ok = SYS_ReadBoardTemperature(&block->board_t_x100);
+  if (!temperature_ok) block->board_t_x100 = INT16_MIN;
+  Fault_ComponentResult(FAULT_COMP_TEMP_SENSOR, temperature_ok, 0U);
+  PulseCounter_Read(&block->count1, &block->count2);
 }
 
-static void append_i16_be(uint8_t *buffer, uint8_t *index, int16_t value)
+static void CommitBlock(const payload_block_t *block)
 {
-  append_u16_be(buffer, index, (uint16_t)value);
+  Solar_Reset(&solar_acc);
+  PulseCounter_Commit(block->count1, block->count2);
 }
 
 static void SendTxData(uint8_t port)
@@ -1090,7 +1366,7 @@ static void SendTxData(uint8_t port)
   /* USER CODE BEGIN SendTxData_1 */
   sensor_t sensor_data;
   uint8_t bufferSize = 0;
-  uint8_t uplink_port = TX_PORT_ENV_BASE;
+  uint8_t uplink_port = PAYLOAD_PORT_BASE;
 
   (void)port;
 
@@ -1103,26 +1379,37 @@ static void SendTxData(uint8_t port)
     Runtime_ExpectProgress(POWER_CHECK_S + 120U);
     return;
   }
-  /* Increment tx_counter */
-  tx_counter++;
-  if (tx_counter > 10U)
+  ReportNvm();
+  /* Installation rounds send port 2 only and leave the round counter alone,
+   * so the normal cycle starts fresh afterwards. */
+  bool installing = Installing();
+  if (!installing)
   {
-    tx_counter = 1U;
+    /* Increment tx_counter */
+    tx_counter++;
+    if (tx_counter > POWER_ROUNDS)
+    {
+      tx_counter = 1U;
+    }
   }
 
-  /* Determine which sensors to read this cycle.
-   * Base TX every 180 s. CO2 every 5th TX (15 min), SPS30 every 10th TX (30 min). */
+  /* Sensors for this round from the adaptive plan (TD_2_0_17). Only what
+   * both the planning mode and the current mode ask for: a sensor that was
+   * not pre-measured would return stale values, and one that was started but
+   * is no longer wanted is put back to sleep. */
+  uint8_t planned = installing ? 0U : PowerPolicy_Measurements(planned_mode, tx_counter);
+  uint8_t wanted = (uint8_t)(planned & PowerPolicy_Measurements(power_policy.mode, tx_counter));
   uint8_t sensor_flags = 0U;
-  if (SCD41_ENABLED && tx_counter % 5U == 0U) { sensor_flags |= SENSOR_FLAG_CO2; }
-  if (tx_counter % 10U == 0U) { sensor_flags |= SENSOR_FLAG_SPS30; }
+  if (SCD41_ENABLED && (wanted & POWER_MEASURE_CO2)) { sensor_flags |= SENSOR_FLAG_CO2; }
+  if (wanted & POWER_MEASURE_PM) { sensor_flags |= SENSOR_FLAG_SPS30; }
+  if ((planned & POWER_MEASURE_PM) && !(wanted & POWER_MEASURE_PM))
+  {
+    (void)SPS30_StopMeasurement();
+    (void)SPS30_Sleep();
+  }
 
   /* Read sensors */
   EnvSensors_Read(&sensor_data, sensor_flags);
-  last_valid_sensors = sensor_data.valid;
-  uint16_t expected = SENSOR_VALID_BATTERY | SENSOR_VALID_RHT | SENSOR_VALID_PRESSURE | SENSOR_VALID_UV;
-  if (sensor_flags & SENSOR_FLAG_CO2) expected |= SENSOR_VALID_CO2;
-  if (sensor_flags & SENSOR_FLAG_SPS30) expected |= SENSOR_VALID_PM;
-  if ((sensor_data.valid & expected) != expected) if (sensor_failures != UINT16_MAX) sensor_failures++;
 
   /* Log raw stored values (scaling noted in unit label). Receiver / human
    * reader converts: T/100 = degC, RH/100 = %, P/10 = hPa. */
@@ -1157,30 +1444,7 @@ static void SendTxData(uint8_t port)
     APP_LOG(TS_ON, VLEVEL_M, "SPS30 TypSize=%u [nm]\r\n", (unsigned)sensor_data.typ_size);
   }
 
-  if ((sensor_flags & SENSOR_FLAG_SPS30) != 0U)
-  {
-    uplink_port = TX_PORT_ENV_FULL;
-  }
-  else if ((sensor_flags & SENSOR_FLAG_CO2) != 0U)
-  {
-    uplink_port = TX_PORT_ENV_EXTENDED;
-  }
-
-  /* Wire format by port, all fields are 2-byte big-endian values:
-   * - fPort 2: T, RH, P, VBAT, UV
-   * - fPort 3: fPort2 + CO2
-   * - fPort 4: fPort3 + PM mass + PM number + typ_size
-   */
-  append_i16_be(AppDataBuffer, &bufferSize, sensor_data.temperature);
-  append_u16_be(AppDataBuffer, &bufferSize, sensor_data.humidity);
-  append_u16_be(AppDataBuffer, &bufferSize, sensor_data.pressure);
-  append_u16_be(AppDataBuffer, &bufferSize, sensor_data.battery_voltage);
-  append_u16_be(AppDataBuffer, &bufferSize, sensor_data.uvi_x100);
-
-  if ((sensor_flags & (SENSOR_FLAG_CO2 | SENSOR_FLAG_SPS30)) != 0U)
-  {
-    append_u16_be(AppDataBuffer, &bufferSize, sensor_data.co2_ppm);
-  }
+  uplink_port = Payload_Port(sensor_flags);
 
   if (sensor_flags & SENSOR_FLAG_SPS30)
   {
@@ -1206,22 +1470,16 @@ static void SendTxData(uint8_t port)
     {
       if (SPS30_StopMeasurement() != SPS30_STATUS_OK || SPS30_Sleep() != SPS30_STATUS_OK)
       {
-        if (sensor_failures != UINT16_MAX) sensor_failures++;
         (void)I2C2_RecoverBus();
         (void)SPS30_Init();
       }
     }
-    append_u16_be(AppDataBuffer, &bufferSize, sensor_data.pm1_0);
-    append_u16_be(AppDataBuffer, &bufferSize, sensor_data.pm2_5);
-    append_u16_be(AppDataBuffer, &bufferSize, sensor_data.pm4_0);
-    append_u16_be(AppDataBuffer, &bufferSize, sensor_data.pm10_0);
-    append_u16_be(AppDataBuffer, &bufferSize, sensor_data.nc_0_5);
-    append_u16_be(AppDataBuffer, &bufferSize, sensor_data.nc_1_0);
-    append_u16_be(AppDataBuffer, &bufferSize, sensor_data.nc_2_5);
-    append_u16_be(AppDataBuffer, &bufferSize, sensor_data.nc_4_0);
-    append_u16_be(AppDataBuffer, &bufferSize, sensor_data.nc_10_0);
-    append_u16_be(AppDataBuffer, &bufferSize, sensor_data.typ_size);
   }
+
+  /* Ports 2, 3 and 4 carry the block (solar, gauge, board temperature, counters). */
+  payload_block_t block;
+  BuildBlock(&block);
+  bufferSize = Payload_Encode(uplink_port, &sensor_data, &block, AppDataBuffer);
 
   APP_LOG(TS_ON, VLEVEL_M, "Uplink payload: fPort=%u, %u bytes\r\n", (unsigned)uplink_port, (unsigned)bufferSize);
 
@@ -1237,45 +1495,75 @@ static void SendTxData(uint8_t port)
     if (!tx_pending) tx_queued_at = SysTimeGetMcuTime().Seconds;
     tx_pending = true;
     failed_uplinks = 0U;
+    /* The modem took the block: the next one starts from here. */
+    CommitBlock(&block);
+    fault_frame_due = true;
+    if (installing)
+    {
+      Led_Flash(LED_1, 1U, 50U, 0U);
+      install_uplinks++;
+      if (install_uplinks % INSTALL_LINKCHECK_EVERY == 0U && install_checks < INSTALL_LINKCHECK_MAX)
+        install_check_due = true;
+    }
   }
   else
   {
-    if (tx_failures != UINT16_MAX) tx_failures++;
+    /* Duty-cycle backpressure (BUSY/NO_TIME) is expected and not reported. */
+    if (tx_status != SMTC_MODEM_RC_BUSY && tx_status != SMTC_MODEM_RC_NO_TIME)
+    {
+      if (tx_rejected != UINT16_MAX) tx_rejected++;
+      Fault_Count(FAULT_CODE(FAULT_CAT_RADIO, FAULT_RADIO_TX_REJECTED));
+    }
     /* Duty-cycle and scheduling backpressure are expected, not a crash. */
     if (tx_status != SMTC_MODEM_RC_BUSY && tx_status != SMTC_MODEM_RC_NO_TIME &&
         ++failed_uplinks >= 5U) Runtime_Fault(RUNTIME_FAULT_MODEM);
   }
 
-  if (EventType == TX_ON_TIMER)
-  {
-    smtc_modem_status_mask_t status_mask = 0;
-    smtc_modem_get_status(STACK_ID, &status_mask);
-    uint32_t dutycycle = (CertMode || ((status_mask & SMTC_MODEM_STATUS_JOINED) != SMTC_MODEM_STATUS_JOINED)) ? CERT_TX_DUTYCYCLE : tx_dutycycle_s;
-
-    if (power_policy.mode == POWER_SAVE) dutycycle *= 2U;
-    if (smtc_modem_alarm_start_timer(dutycycle) != SMTC_MODEM_RC_OK)
-      Runtime_Fault(RUNTIME_FAULT_MODEM);
-    Runtime_ExpectProgress(dutycycle + 600U);
-    next_measurement_at = SysTimeGetMcuTime().Seconds + dutycycle;
-
-    /* Schedule pre-measurement only for the next cycle where data is needed */
-    uint8_t next_counter = (tx_counter % 10U) + 1U;
-
-    if (SCD41_ENABLED && next_counter % 5U == 0U)
-    {
-      UTIL_TIMER_SetPeriod(&Scd41Timer, (dutycycle * 1000U > SCD41_PRE_MEASUREMENT_TIME_MS) ? dutycycle * 1000U - SCD41_PRE_MEASUREMENT_TIME_MS : 1U);
-      UTIL_TIMER_Start(&Scd41Timer);
-      UTIL_TIMER_SetPeriod(&Scd41RestartTimer, (dutycycle * 1000U > SCD41_RESTART_TIME_MS) ? dutycycle * 1000U - SCD41_RESTART_TIME_MS : 1U);
-      UTIL_TIMER_Start(&Scd41RestartTimer);
-    }
-
-    if (next_counter % 10U == 0U)
-    {
-      UTIL_TIMER_SetPeriod(&Sps30Timer, (dutycycle * 1000U > SPS30_PRE_MEASUREMENT_TIME_MS) ? dutycycle * 1000U - SPS30_PRE_MEASUREMENT_TIME_MS : 1U);
-      UTIL_TIMER_Start(&Sps30Timer);
-    }
-  }
+  if (EventType == TX_ON_TIMER) ScheduleNextRound();
   /* USER CODE END SendTxData_1 */
+}
+
+/* Alarm for the next round, from now, plus the pre-measurements it needs.
+ * Also used when a downlink changes the interval, so it applies at once. */
+/* ADD YOUR SENSOR (slow parts): a sensor that needs seconds to measure gets
+ * a pre-measurement timer here like the SCD41/SPS30. Its callback only posts
+ * an event; the I2C work runs in ProcessSensorEvents(). */
+static void ScheduleNextRound(void)
+{
+  smtc_modem_status_mask_t status_mask = 0;
+  smtc_modem_get_status(STACK_ID, &status_mask);
+  uint32_t dutycycle = (CertMode || ((status_mask & SMTC_MODEM_STATUS_JOINED) != SMTC_MODEM_STATUS_JOINED)) ? CERT_TX_DUTYCYCLE : tx_dutycycle_s;
+
+  dutycycle = PowerPolicy_Interval(power_policy.mode, dutycycle);
+  bool installing = Installing() && (status_mask & SMTC_MODEM_STATUS_JOINED);
+  if (installing) dutycycle = INSTALL_INTERVAL_S;
+  if (smtc_modem_alarm_start_timer(dutycycle) != SMTC_MODEM_RC_OK)
+    Runtime_Fault(RUNTIME_FAULT_MODEM);
+  Runtime_ExpectProgress(dutycycle + 600U);
+  next_measurement_at = SysTimeGetMcuTime().Seconds + dutycycle;
+
+  /* Schedule pre-measurement only for the next cycle where data is needed:
+   * SCD41 12 s and SPS30 16.5 s ahead, per the plan of the current mode. */
+  uint8_t next_counter = (uint8_t)((tx_counter % POWER_ROUNDS) + 1U);
+  uint8_t next = installing ? 0U : PowerPolicy_Measurements(power_policy.mode, next_counter);
+  planned_mode = power_policy.mode;
+  UTIL_TIMER_Stop(&Scd41Timer);
+  UTIL_TIMER_Stop(&Scd41RestartTimer);
+  UTIL_TIMER_Stop(&Sps30Timer);
+
+  if (SCD41_ENABLED && (next & POWER_MEASURE_CO2))
+  {
+    UTIL_TIMER_SetPeriod(&Scd41Timer, (dutycycle * 1000U > SCD41_PRE_MEASUREMENT_TIME_MS) ? dutycycle * 1000U - SCD41_PRE_MEASUREMENT_TIME_MS : 1U);
+    UTIL_TIMER_Start(&Scd41Timer);
+    UTIL_TIMER_SetPeriod(&Scd41RestartTimer, (dutycycle * 1000U > SCD41_RESTART_TIME_MS) ? dutycycle * 1000U - SCD41_RESTART_TIME_MS : 1U);
+    UTIL_TIMER_Start(&Scd41RestartTimer);
+  }
+
+  if (next & POWER_MEASURE_PM)
+  {
+    UTIL_TIMER_SetPeriod(&Sps30Timer, (dutycycle * 1000U > SPS30_PRE_MEASUREMENT_TIME_MS) ? dutycycle * 1000U - SPS30_PRE_MEASUREMENT_TIME_MS : 1U);
+    UTIL_TIMER_Start(&Sps30Timer);
+  }
 }
 
 static void processRxData(const uint8_t *payload, uint8_t size, const smtc_modem_dl_metadata_t *metadata)
@@ -1299,6 +1587,7 @@ static void processRxData(const uint8_t *payload, uint8_t size, const smtc_modem
   }
 
   const uint8_t command = payload[0];
+  uint16_t result = FAULT_CMD_OK;
   APP_LOG(TS_ON, VLEVEL_M, "Received command 0x%02X (size=%u, port=%u)\r\n",
           (unsigned)command,
           (unsigned)size,
@@ -1309,7 +1598,11 @@ static void processRxData(const uint8_t *payload, uint8_t size, const smtc_modem
     case RX_CMD_TRIGGER_SPS30_CLEANING:
     {
       ReadBattery();
-      if (power_policy.mode != POWER_NORMAL || !(battery_sample.valid & SENSOR_VALID_BATTERY)) break;
+      if (power_policy.mode != POWER_NORMAL || !(battery_sample.valid & SENSOR_VALID_BATTERY))
+      {
+        result = FAULT_CMD_REFUSED;
+        break;
+      }
       bool measurement_started = false;
       bool cleaning_started = false;
 
@@ -1318,6 +1611,7 @@ static void processRxData(const uint8_t *payload, uint8_t size, const smtc_modem
       if (SPS30_AcquireBus() != SPS30_STATUS_OK)
       {
         APP_LOG(TS_ON, VLEVEL_M, "SPS30 bus acquire failed\r\n");
+        result = FAULT_CMD_FAILED;
         break;
       }
 
@@ -1325,6 +1619,7 @@ static void processRxData(const uint8_t *payload, uint8_t size, const smtc_modem
       {
         (void)SPS30_ReleaseBus();
         APP_LOG(TS_ON, VLEVEL_M, "SPS30 wake-up failed\r\n");
+        result = FAULT_CMD_FAILED;
         break;
       }
 
@@ -1357,7 +1652,7 @@ static void processRxData(const uint8_t *payload, uint8_t size, const smtc_modem
       }
 
       (void)SPS30_ReleaseBus();
-
+      if (!cleaning_started) result = FAULT_CMD_FAILED;
       break;
     }
     case RX_CMD_SET_TX_INTERVAL:
@@ -1365,6 +1660,7 @@ static void processRxData(const uint8_t *payload, uint8_t size, const smtc_modem
       if (size < 3U)
       {
         APP_LOG(TS_ON, VLEVEL_M, "SET_TX_INTERVAL: payload too short (size=%u)\r\n", (unsigned)size);
+        result = FAULT_CMD_INVALID;
         break;
       }
 
@@ -1374,44 +1670,84 @@ static void processRxData(const uint8_t *payload, uint8_t size, const smtc_modem
       {
         APP_LOG(TS_ON, VLEVEL_M, "SET_TX_INTERVAL: %u s out of range [%u..%u], ignored\r\n",
                 (unsigned)new_interval, (unsigned)APP_TX_DUTYCYCLE_MIN_S, (unsigned)APP_TX_DUTYCYCLE_MAX_S);
+        result = FAULT_CMD_INVALID;
         break;
       }
 
-      if (AppConfig_SaveTxDutycycle(new_interval))
+      device_settings_t next = settings;
+      next.interval_s = new_interval;
+      if (Settings_Save(&next))
       {
+        /* Applies now, not after the next restart: the next round is
+         * rescheduled from this moment with the new interval. */
+        Settings_Apply(&next);
         APP_LOG(TS_ON, VLEVEL_M, "SET_TX_INTERVAL: TX interval set to %u s (saved)\r\n", (unsigned)tx_dutycycle_s);
       }
       else
       {
         APP_LOG(TS_ON, VLEVEL_M, "SET_TX_INTERVAL: TX interval unchanged at %u s (flash save FAILED)\r\n", (unsigned)tx_dutycycle_s);
+        result = FAULT_CMD_SAVE_FAILED;
       }
       break;
     }
-    case 0x12U:
+    case SETTINGS_CMD:
     {
-      uint8_t diagnostic[26] = {1U, (uint8_t)power_policy.mode};
-      uint8_t n = 2U;
-      uint32_t words[] = {SysTimeGetMcuTime().Seconds, Runtime_BootCount(), Runtime_ResetFlags()};
-      for (uint8_t i = 0; i < 3U; ++i)
-      { append_u16_be(diagnostic, &n, (uint16_t)(words[i] >> 16)); append_u16_be(diagnostic, &n, (uint16_t)words[i]); }
-      append_u16_be(diagnostic, &n, (uint16_t)((Runtime_LastFault() << 8) | Runtime_LastFaultDetail()));
-      append_u16_be(diagnostic, &n, tx_failures);
-      append_u16_be(diagnostic, &n, sensor_failures);
-      append_u16_be(diagnostic, &n, last_valid_sensors);
-      append_u16_be(diagnostic, &n, Runtime_PanicCount());
-      diagnostic[n++] = Runtime_NvmErrorCount();
-      diagnostic[n++] = Runtime_LastNvmError();
-      (void)smtc_modem_request_uplink(STACK_ID, 5U, false, diagnostic, n);
+      device_settings_t next;
+      if (!DeviceSettings_ParseDownlink(payload, size, &next))
+      {
+        APP_LOG(TS_ON, VLEVEL_M, "SETTINGS: invalid (size=%u), nothing changed\r\n", (unsigned)size);
+        result = FAULT_CMD_INVALID;
+      }
+      else if (!Settings_Save(&next))
+      {
+        APP_LOG(TS_ON, VLEVEL_M, "SETTINGS: flash save FAILED, nothing changed\r\n");
+        result = FAULT_CMD_SAVE_FAILED;
+      }
+      else
+      {
+        Settings_Apply(&next);
+        APP_LOG(TS_ON, VLEVEL_M, "SETTINGS: revision %u, interval %u s, save %u, recovery %u, standby %u, resume %u mV\r\n",
+                (unsigned)next.revision, (unsigned)next.interval_s, (unsigned)next.th.save,
+                (unsigned)next.th.recovery, (unsigned)next.th.standby, (unsigned)next.th.resume);
+      }
+      break;
+    }
+    case RX_CMD_STATUS_REPORT:
+      /* Open problems, version and option byte again on fPort 99, the
+       * settings report on fPort 6 with the TXDONE after it. All through
+       * the fault queue: a second request_uplink would replace a pending one
+       * in LBM, which lost the fPort 5 diagnostic up to 2.1.0. */
+    {
+      /* After the report: 0x0544 when it applies and the acknowledgement. */
+      bool iwdg_missing = !Standby_IwdgReady();
+      if (!Fault_QueueStatus((uint16_t)((APP_VERSION_MAIN << 8) | APP_VERSION_SUB1),
+                             (uint8_t)(1U + (iwdg_missing ? 1U : 0U))))
+      {
+        APP_LOG(TS_ON, VLEVEL_M, "STATUS: fault queue too full, try again later\r\n");
+        result = FAULT_CMD_FAILED;
+        break;
+      }
+      if (iwdg_missing)
+        Fault_Event(FAULT_CODE(FAULT_CAT_SYSTEM, FAULT_SYS_NO_IWDG_STDBY), 0U);
+      APP_LOG(TS_ON, VLEVEL_M, "STATUS: report queued\r\n");
       break;
     }
     case RX_CMD_SOFTWARE_RESET:
       APP_LOG(TS_ON, VLEVEL_M, "Message: Trigger software reset\r\n");
-      HAL_NVIC_SystemReset();
+      /* An acknowledgement queued now would die with the reset: the boot
+       * entry 0x0540 carries reason 7 instead. */
+      Runtime_Restart(RUNTIME_REASON_COMMAND);
       break;
     default:
       APP_LOG(TS_ON, VLEVEL_M, "Message: Unknown command 0x%02X\r\n", (unsigned)command);
+      result = FAULT_CMD_UNKNOWN;
       break;
   }
+  /* Leaves with the next fPort 99 frame, not at once. */
+  Fault_Event(FAULT_CODE(FAULT_CAT_COMMAND, command), result);
+  /* Accepted or refused, the backend gets the values that are in effect. */
+  if (command == SETTINGS_CMD || command == RX_CMD_SET_TX_INTERVAL || command == RX_CMD_STATUS_REPORT)
+    settings_report_due = true;
 }
 
 
@@ -1468,6 +1804,45 @@ static void OnSps30CleanupTimerEvent(void *context)
   sensor_events |= EVENT_SPS_STOP;
 }
 
+static void OnSolarTimerEvent(void *context)
+{
+  (void)context;
+  sensor_events |= EVENT_SOLAR;
+}
+
+static void SampleSolar(void)
+{
+  solar_sample_t sample = { 0 };
+  INA226_Data_t ina;
+
+  if (INA226_Measure(&ina) == INA226_OK)
+  {
+    sample.ina_valid = true;
+    sample.bus_mv = ina.bus_mv;
+    sample.current_01ma = ina.current_01ma;
+    Fault_ComponentResult(FAULT_COMP_INA226, true, 0U);
+  }
+  else
+  {
+    Fault_ComponentResult(FAULT_COMP_INA226, false, INA226_LastI2cError());
+    /* A part missing at boot is retried here, cheaply, every sample; the
+     * bus is recovered once, when a read error becomes persistent. */
+    if (INA226_Init() != INA226_OK && Fault_IsActive(FAULT_CODE(FAULT_CAT_READ_ERROR, FAULT_COMP_INA226)) &&
+        !solar_bus_recovered)
+    {
+      solar_bus_recovered = true;
+      (void)I2C2_RecoverBus();
+    }
+  }
+  if (sample.ina_valid) solar_bus_recovered = false;
+  /* The divider is measured as well, also as a cross-check of VBUS. */
+  sample.adc_valid = SYS_ReadSolarMv(&sample.adc_mv);
+  Fault_ComponentResult(FAULT_COMP_SOLAR_ADC, sample.adc_valid, 0U);
+  /* CRATE moves in 0.208 %/h steps; the block carries the mean of all samples. */
+  sample.crate_valid = MAX17048_ReadCrate(&sample.crate_x100) == MAX17048_OK;
+  Solar_Add(&solar_acc, &sample);
+}
+
 static void ChargerSafetyTimerReset(void)
 {
   BQ25185_ChargeDisable();
@@ -1484,38 +1859,43 @@ static void OnChargerSafetyTimerEvent(void *context)
   ChargerSafetyTimerReset();
 }
 
-static void AppConfig_Load(void)
+static void Settings_Load(void)
 {
-  app_config_t cfg = { 0 };
+  app_store_t store;
 
-  if (!Nvm_Read(NVM_CONFIG_OFFSET, &cfg, sizeof(cfg)))
+  DeviceSettings_Defaults(&settings, APP_TX_DUTYCYCLE);
+  settings_from_nvm = false;
+  if (Nvm_Read(NVM_CONFIG_OFFSET, &store, sizeof store))
   {
-    APP_LOG(TS_OFF, VLEVEL_M, "AppConfig: flash read failed, using default TX interval %u s\r\n",
-            (unsigned)tx_dutycycle_s);
-    return;
+    settings_load_t loaded = DeviceSettings_DecodeRecord(store.settings, &settings);
+    settings_from_nvm = loaded == SETTINGS_LOADED;
+    /* A broken record means defaults, reported as 0x0543 detail NVM_ERR_SETTINGS. */
+    if (loaded == SETTINGS_CORRUPT) Runtime_NoteNvmError(NVM_ERR_SETTINGS);
+    /* Nothing usable from 2.1: keep the interval firmware 2.0 stored. */
+    if (!settings_from_nvm && store.legacy.magic == APP_CONFIG_MAGIC &&
+        DeviceSettings_IntervalValid(store.legacy.tx_dutycycle_s))
+      settings.interval_s = (uint16_t)store.legacy.tx_dutycycle_s;
   }
-
-  if ((cfg.magic == APP_CONFIG_MAGIC) &&
-      (cfg.tx_dutycycle_s >= APP_TX_DUTYCYCLE_MIN_S) &&
-      (cfg.tx_dutycycle_s <= APP_TX_DUTYCYCLE_MAX_S))
-  {
-    tx_dutycycle_s = cfg.tx_dutycycle_s;
-    APP_LOG(TS_OFF, VLEVEL_M, "AppConfig: loaded TX interval %u s from flash\r\n", (unsigned)tx_dutycycle_s);
-  }
-  else
-  {
-    APP_LOG(TS_OFF, VLEVEL_M, "AppConfig: no valid config, using default TX interval %u s\r\n",
-            (unsigned)tx_dutycycle_s);
-  }
+  tx_dutycycle_s = settings.interval_s;
+  APP_LOG(TS_OFF, VLEVEL_M, "Settings: revision %u, interval %u s%s\r\n", (unsigned)settings.revision,
+          (unsigned)settings.interval_s, settings_from_nvm ? "" : " (defaults)");
 }
 
-static bool AppConfig_SaveTxDutycycle(uint32_t dutycycle_s)
+static bool Settings_Save(const device_settings_t *next)
 {
-  app_config_t cfg;
-  cfg.magic          = APP_CONFIG_MAGIC;
-  cfg.tx_dutycycle_s = dutycycle_s;
+  app_store_t store = { .legacy = { APP_CONFIG_MAGIC, next->interval_s } };
+  DeviceSettings_EncodeRecord(next, store.settings);
+  /* Nvm_Write skips the flash when nothing changed. */
+  return Nvm_Write(NVM_CONFIG_OFFSET, &store, sizeof store);
+}
 
-  return Nvm_Write(NVM_CONFIG_OFFSET, &cfg, sizeof(cfg));
+static void Settings_Apply(const device_settings_t *next)
+{
+  settings = *next;
+  settings_from_nvm = true;
+  tx_dutycycle_s = settings.interval_s;
+  PowerPolicy_SetThresholds(&power_policy, &settings.th);
+  if (EventType == TX_ON_TIMER) ScheduleNextRound();
 }
 
 /* USER CODE END PrFD_LedEvents */

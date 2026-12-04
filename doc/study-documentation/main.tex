@@ -60,7 +60,7 @@
   \vfill
   \begin{tabular}{rl}
     Name:           & Felix Knoll \\
-    Abgabedatum:    & \today
+    Abgabedatum:    & 7. September 2026
   \end{tabular}
 \end{titlepage}
 
@@ -128,19 +128,19 @@ Das Herzstück bildet der \textbf{STM32WLE5CCU6}. Ein SoC mit ARM Cortex-M4 (48\
 
 \begin{figure}[H]
   \centering
-  \includegraphics[width=0.72\linewidth]{../../hardware/ordered_pcb/pcb_3d_render}
-  \caption{3D-Render des Custom PCB (EasyEDA Pro)}
+  \includegraphics[width=0.72\linewidth]{../assets/pcb_render.jpg}
+  \caption{3D-Render des Custom PCB, Revision 2 (PCB 1.1, EasyEDA Pro)}
 \end{figure}
 
 \clearpage
 \subsection*{Gehäuse: Stevenson Screen}
 
-Ein selbst in Fusion\,360 entworfenes, mehrlagiges Lamellen-Gehäuse aus weißem \textbf{ASA-Kunststoff} (UV-beständig, witterungsfest) schützt die Sensoren vor Direktsonne und Regen bei freier Luftzirkulation. Mehrere 3D-Druckdurchläufe für Passgenauigkeit nötig. Der \textbf{LTR390-UV-Sensor} ist hinter einer Polystyrol-Abdeckung (ca.~2\,mm) verbaut; ein empirischer Korrekturfaktor $17/13 \approx 1{,}31$ wird als Ganzzahl-Bruchrechnung in der Firmware angewandt.
+Ein selbst in Fusion\,360 entworfenes, mehrlagiges Lamellen-Gehäuse aus hellem \textbf{ASA-Kunststoff} (UV-beständig, witterungsfest) schützt die Sensoren vor Direktsonne und Regen bei freier Luftzirkulation. Mehrere 3D-Druckdurchläufe für Passgenauigkeit nötig. Der \textbf{LTR390-UV-Sensor} ist hinter einer Polystyrol-Abdeckung (ca.~2\,mm) verbaut; ein empirischer Korrekturfaktor $17/13 \approx 1{,}31$ wird als Ganzzahl-Bruchrechnung in der Firmware angewandt.
 
 \begin{figure}[H]
   \centering
-  \includegraphics[width=0.55\linewidth]{../assets/station_outdoor}
-  \caption{Montierte HydroNodeStation im Außeneinsatz}
+  \includegraphics[width=0.55\linewidth]{../assets/station_field.jpg}
+  \caption{HydroNodeStation: Stevenson Screen mit Sensorkopf und Platinengehäuse mit Antenne}
 \end{figure}
 
 \clearpage
@@ -398,12 +398,12 @@ Gesamtladung pro Tag: ${\approx}183.408\,\text{mC} \;/\; 3600 = \mathbf{{\approx
 
 \textbf{Custom PCB:} TPS63900-Fehler identifiziert und mit Breakout-Workaround behoben. Alle fünf Kernsensoren verifiziert. LoRaWAN-Uplinks fließen per HTTP-Webhook direkt ins HydroNode-Backend. PPK2-Strommessung durchgeführt. Station seit Ende Mai 2026 im Außen-Feldtest.
 
-Live-Dashboard: \url{https://hydronode.tech/stations/public/004dd7e7-5c27-4de0-bff5-24116f721658}
+Live-Dashboard: \url{https://hydronode.tech/stations/public/0f1df7db-473a-45fd-a4a0-1dfb69802d19}
 
 \begin{figure}[H]
   \centering
-  \includegraphics[width=\linewidth]{../assets/dashboard_preview}
-  \caption{Live-Dashboard der HydroNodeStation}
+  \includegraphics[width=\linewidth]{../assets/station_dashboard.png}
+  \caption{Öffentliches Live-Dashboard der HydroNodeStation}
 \end{figure}
 
 \textbf{Noch ausstehend:} Solar-Autarkie-Verifikation (BQ25185) unter verschiedenen Lichtbedingungen; Langzeit-Batterie-Laufzeitmessung.
