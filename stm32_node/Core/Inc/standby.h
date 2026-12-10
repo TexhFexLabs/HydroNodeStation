@@ -21,4 +21,11 @@ void Standby_CheckWake(void);
  * resume threshold for the wake-ups, arms the RTC and enters Standby. Does not
  * return. */
 void Standby_Enter(uint16_t resume_mv) __attribute__((noreturn));
+/* Lockout count (PowerPolicy_LockoutAdd) in an RTC backup register: the
+ * hourly wake-up adds an hour when the cell is at or above the factory
+ * resume threshold but below the configured one, and boots normally once
+ * POWER_LOCKOUT_S is reached so the application falls back to the factory
+ * thresholds. */
+uint32_t Standby_LockoutWord(void);
+void Standby_SetLockoutWord(uint32_t word);
 #endif

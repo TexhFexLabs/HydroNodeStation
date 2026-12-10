@@ -47,9 +47,12 @@ typedef struct { uint8_t save, minimal; } power_soc_t;
  * cold cell pulls it 150 to 280 mV down for seconds (field data, December
  * 2026). Readings are taken at least POWER_CHECK_S apart when idle. */
 #define POWER_CONFIRM_READINGS      2U
-/* Rules shared with backend, web, apps and ESP firmware (Power-Sync §5). */
+/* Rules shared with backend, web, apps and ESP firmware (Power-Sync §5).
+ * 4100 mV is the backend's LiPo limit per cell (ThresholdRules): up to 2.2.1
+ * the station took 4200, and save/resume 4200 mV held a healthy cell, which
+ * rests below that, in RECOVERY/Standby for good. */
 #define POWER_PACK_MIN_MV           2800U
-#define POWER_PACK_MAX_MV           4200U
+#define POWER_PACK_MAX_MV           4100U
 #define POWER_GAP_STANDBY_MV        50U   /* standby + 50 <= recovery */
 #define POWER_GAP_RECOVERY_MV       50U   /* recovery + 50 <= save */
 #define POWER_GAP_RESUME_MV         100U  /* recovery + 100 <= resume */
@@ -96,6 +99,16 @@ void PowerPolicy_Update(power_policy_t *p, uint16_t mv, bool valid, uint32_t now
  * default for an empty or foreign word. */
 uint32_t PowerPolicy_PackResume(uint16_t resume_mv);
 uint16_t PowerPolicy_UnpackResume(uint32_t word);
+/* Lockout fallback (2.2.2): time spent in RECOVERY/Standby although the cell
+ * is at or above the factory resume threshold, i.e. only the configured
+ * thresholds keep the station off the air. After POWER_LOCKOUT_S the station
+ * returns to the factory thresholds and reports 0x0547. The count lives in
+ * an RTC backup word (tagged, seconds saturate), so the hourly Standby
+ * wake-ups add to it without flash. A valid reading below the factory resume
+ * clears it, an invalid one neither adds nor clears. */
+#define POWER_LOCKOUT_S             (3U * 86400U)
+uint32_t PowerPolicy_LockoutAdd(uint32_t word, uint16_t mv, bool valid, uint32_t elapsed_s);
+uint32_t PowerPolicy_LockoutSeconds(uint32_t word);
 /* Adaptive measurement plan (TD_2_0_17). Rounds count 1..10.
  *   NORMAL:  base interval (180 s), CO2 every 5th round, PM every 10th.
  *   SAVE:    twice the base interval, CO2 every 10th round, no PM.

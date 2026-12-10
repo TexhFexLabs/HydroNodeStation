@@ -11,6 +11,17 @@
 /* Resume threshold for the hourly wake-up (PowerPolicy_PackResume). DR0-2 hold
  * the timer, DR3-7 the runtime health record. */
 #define STANDBY_BKP_RESUME RTC_BKP_DR8
+#define STANDBY_BKP_LOCKOUT RTC_BKP_DR9
+
+uint32_t Standby_LockoutWord(void)
+{
+  return HAL_RTCEx_BKUPRead(&hrtc, STANDBY_BKP_LOCKOUT);
+}
+
+void Standby_SetLockoutWord(uint32_t word)
+{
+  HAL_RTCEx_BKUPWrite(&hrtc, STANDBY_BKP_LOCKOUT, word);
+}
 
 bool Standby_IwdgReady(void)
 {
@@ -61,7 +72,13 @@ void Standby_CheckWake(void)
   {
     return;
   }
+  /* Only the configured thresholds keep a healthy cell asleep: count the
+   * hour, and boot once it adds up to POWER_LOCKOUT_S (the application then
+   * restores the factory thresholds). */
   HAL_PWR_EnableBkUpAccess();
+  uint32_t lockout = PowerPolicy_LockoutAdd(Standby_LockoutWord(), battery.voltage_mv, true, STANDBY_WAKE_MIN * 60U);
+  Standby_SetLockoutWord(lockout);
+  if (PowerPolicy_LockoutSeconds(lockout) >= POWER_LOCKOUT_S) return;
   MX_RTC_Init();
   standby_sleep();
 }

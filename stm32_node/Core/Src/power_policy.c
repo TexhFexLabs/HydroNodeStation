@@ -1,6 +1,8 @@
 #include "power_policy.h"
 
 #define RESUME_TAG 0x52530000UL /* "RS" in the upper half of the backup word */
+#define LOCKOUT_TAG 0x4C000000UL /* "L" in the top byte, seconds below */
+#define LOCKOUT_MAX 0x00FFFFFFUL
 
 bool PowerPolicy_Validate(const power_thresholds_t *t)
 {
@@ -157,6 +159,20 @@ uint16_t PowerPolicy_UnpackResume(uint32_t word)
     if ((word & 0xFFFF0000UL) != RESUME_TAG || mv < POWER_PACK_MIN_MV || mv > POWER_PACK_MAX_MV)
         return POWER_DEFAULT_RESUME_MV;
     return mv;
+}
+
+uint32_t PowerPolicy_LockoutSeconds(uint32_t word)
+{
+    return (word & ~LOCKOUT_MAX) == LOCKOUT_TAG ? word & LOCKOUT_MAX : 0U;
+}
+
+uint32_t PowerPolicy_LockoutAdd(uint32_t word, uint16_t mv, bool valid, uint32_t elapsed_s)
+{
+    uint32_t s = PowerPolicy_LockoutSeconds(word);
+    if (!valid) { return LOCKOUT_TAG | s; }
+    if (mv < POWER_DEFAULT_RESUME_MV) { return LOCKOUT_TAG; }
+    s = elapsed_s >= LOCKOUT_MAX - s ? LOCKOUT_MAX : s + elapsed_s;
+    return LOCKOUT_TAG | s;
 }
 
 uint8_t PowerPolicy_Measurements(power_mode_t mode, uint8_t round)

@@ -264,6 +264,7 @@ static void UpdateBoardTemperature(void);
 static void BatteryLoadUntil(uint32_t seconds_from_now);
 static bool BatteryLoaded(void);
 static void ReportNvm(void);
+static void CheckLockout(void);
 static bool SendFaultFrame(void);
 static void DropWaitingUplink(void);
 static bool ExtraFits(void);
@@ -620,6 +621,9 @@ static bool sps_started;
 #define BATTERY_SETTLE_S     2U
 #define GAUGE_SETTLE_S     180U
 static uint32_t battery_load_until, gauge_settle_until;
+/* Lockout count (PowerPolicy_LockoutAdd): last tick while in RECOVERY. */
+static uint32_t lockout_tick_at;
+static bool lockout_ticking;
 /* Board temperature: filtered, feeds the gauge and the charge inhibit. */
 static board_temp_t board_temp;
 static bool board_temp_read_ok;
@@ -989,6 +993,7 @@ static void ServicePower(void)
 {
   bool checked = (uint32_t)(SysTimeGetMcuTime().Seconds - battery_checked_at) >= POWER_CHECK_S;
   if (checked) ReadBattery();
+  if (checked || power_policy.mode != POWER_RECOVERY) CheckLockout();
   if (power_policy.mode == POWER_RECOVERY)
   {
     if (!recovery_stopped)
@@ -1020,6 +1025,45 @@ static void ServicePower(void)
       Standby_Enter(power_policy.th.resume);
   }
   else recovery_stopped = false;
+}
+
+/* Thresholds that keep a healthy cell in RECOVERY/Standby (a valid but
+ * unlucky downlink 14, or one from before the 4100-mV limit): after
+ * POWER_LOCKOUT_S at or above the factory resume threshold the station
+ * returns to the factory thresholds, saves them, reports 0x0547 and the
+ * settings. The Standby wake-ups count too (standby.c). */
+static void CheckLockout(void)
+{
+  const power_thresholds_t factory = POWER_DEFAULT_THRESHOLDS;
+  uint32_t now = SysTimeGetMcuTime().Seconds;
+  bool own = memcmp(&settings.th, &factory, sizeof factory) != 0;
+  if (power_policy.mode != POWER_RECOVERY || !own)
+  {
+    lockout_ticking = false;
+    if (Standby_LockoutWord() != 0U) Standby_SetLockoutWord(0U);
+    return;
+  }
+  uint32_t elapsed = lockout_ticking ? now - lockout_tick_at : 0U;
+  lockout_tick_at = now;
+  lockout_ticking = true;
+  uint32_t word = PowerPolicy_LockoutAdd(Standby_LockoutWord(), battery_sample.battery_voltage,
+                                         (battery_sample.valid & SENSOR_VALID_BATTERY) != 0U, elapsed);
+  Standby_SetLockoutWord(word);
+  uint32_t seconds = PowerPolicy_LockoutSeconds(word);
+  if (seconds < POWER_LOCKOUT_S) return;
+  device_settings_t next = settings;
+  next.th = factory;
+  /* Applied also when the save fails: a reset would bring the lockout back,
+   * and then the count starts again. */
+  if (!Settings_Save(&next)) Runtime_NoteNvmError(Nvm_LastError());
+  settings = next;
+  PowerPolicy_SetThresholds(&power_policy, &settings.th);
+  power_policy.standby = false;
+  Fault_Event(FAULT_CODE(FAULT_CAT_SYSTEM, FAULT_SYS_FACTORY_THRESHOLDS), (uint16_t)(seconds / 3600U));
+  settings_report_due = true;
+  Standby_SetLockoutWord(0U);
+  lockout_ticking = false;
+  APP_LOG(TS_ON, VLEVEL_M, "Lockout: factory thresholds restored after %u h\r\n", (unsigned)(seconds / 3600U));
 }
 
 static void ServiceJoin(void)

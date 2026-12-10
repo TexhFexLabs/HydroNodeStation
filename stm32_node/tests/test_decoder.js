@@ -88,5 +88,7 @@ assert.equal(status[0].open_states,2);assert.equal(status[0].text,'Status report
 const nonce=decodeUplink({fPort:99,bytes:[0x05,0x46,0x0F,0xA0, 0x05,0x46,0,0]}).data.entries;
 assert.equal(nonce[0].text,'DevNonces running out, 4000 left');assert.equal(nonce[0].nonces_left,4000);
 assert.equal(nonce[1].text,'DevNonces used up, joins stopped');
+const lock=decodeUplink({fPort:99,bytes:[0x05,0x47,0,72]}).data.entries[0];
+assert.equal(lock.hours,72);assert.equal(lock.text,'Factory battery thresholds restored after 72 h off the air with a charged cell');
 assert.equal(status[1].version,'2.1');assert.equal(status[2].i2c_address,0x62);assert.equal(status[3].text,'Command 0x12 executed');
-console.log('Decoder: negative temperatures, null sentinels, lengths, diagnostic uint32, split fault code and anomaly counters, 2.0 block on ports 2/3, 1.x lengths port 99 fault entries, port 6 settings report (layouts 1 and 2, MINIMAL), 0x0322, 0x0614 answers and 0x0545 status report, 0x0546 DevNonce passed');
+console.log('Decoder: negative temperatures, null sentinels, lengths, diagnostic uint32, split fault code and anomaly counters, 2.0 block on ports 2/3, 1.x lengths port 99 fault entries, port 6 settings report (layouts 1 and 2, MINIMAL), 0x0322, 0x0614 answers and 0x0545 status report, 0x0546 DevNonce, 0x0547 lockout passed');

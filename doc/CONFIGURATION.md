@@ -67,7 +67,9 @@ The measurement plan follows the battery: the voltage thresholds and, since firm
 | RECOVERY | below Recovery (3300 mV); also a boot without a valid reading | Resume (3600 mV) stable for 60 s | none | no | no | no | off |
 | Standby | in RECOVERY, 2 valid readings in a row below Standby (3200 mV) | wake-up every 60 min, boot at Resume (3600 mV) or more | none | no | no | off |
 
-The station checks new thresholds against the same rules as the backend: every value 2800 to 4200 mV, Standby at least 50 mV below Recovery, Recovery at least 50 mV below Save, Resume at least 100 mV above Recovery and at most 400 mV above Save. Charge tiers: each 0 (off) or 5 to 80 %, with both on the minimal tier at least 5 % below the save tier.
+Thresholds that keep a healthy cell off the air fall back on their own (firmware 2.2.2): 3 days in RECOVERY/Standby with every valid reading at or above the factory Resume (3600 mV) while the station runs other thresholds restore the factory thresholds (saved in flash, interval and charge tiers unchanged), report `0x0547` and the settings report after the join. The hourly Standby wake-up counts in an RTC backup register (DR9), so the count needs no flash and survives Standby; a valid reading below 3600 mV clears it.
+
+The station checks new thresholds against the same rules as the backend: every value 2800 to 4100 mV (the backend's LiPo range per cell; up to firmware 2.2.1 the station took 4200 mV), Standby at least 50 mV below Recovery, Recovery at least 50 mV below Save, Resume at least 100 mV above Recovery and at most 400 mV above Save. Charge tiers: each 0 (off) or 5 to 80 %, with both on the minimal tier at least 5 % below the save tier.
 
 Why 25 % and 10 %: the cell holds about 1050 mAh (December 2026, from charge against solar current), NORMAL takes about 50 mAh a day and the SPS30 about 40 % of it. At 25 % about 260 mAh are left, which keeps temperature, humidity, pressure and hourly CO2 running for about ten grey days; at 10 % the rest keeps the weather values for about four more days before the voltage takes over. Readings while the SPS30 fan runs never count (it pulls a cold cell 150 to 280 mV down).
 
@@ -232,6 +234,7 @@ Parts for `0x01`/`0x02`: `0x01` SHT45, `0x02` BMP390, `0x03` LTR390, `0x04` SCD4
 | `0x0544` | Option byte IWDG_STDBY not cleared, no Standby | 0 |
 | `0x0545` | Status report (command `12`, firmware 2.1.1) | number of open states that follow |
 | `0x0546` | DevNonces running out (firmware 2.2.2): sent with every join from nonce `0xF000` on; 0 = used up, the station no longer joins | nonces left |
+| `0x0547` | Factory thresholds restored (firmware 2.2.2): the configured thresholds kept the station in RECOVERY/Standby for 3 days with the cell at or above the factory resume (3600 mV) | hours counted |
 | `0x054F` | Queue overflow | dropped entries |
 
 Restart reasons (high byte of `0x0540`): 0 none, 1 HAL, 2 CPU, 3 modem, 4 missing progress, 5 NVM, 6 LSE, 7 command `FF`, 8 Standby wake-up. Reset flags (low byte): bit 0 pin, 1 brown-out, 2 software, 3 IWDG, 4 WWDG, 5 low-power, 6 option byte, bit 7 free.
@@ -240,7 +243,7 @@ Examples: `0102 0077` = BMP390 not found at start; `0205 0004` = SPS30 read erro
 
 **Sending.** States (`0x01`-`0x03`) are reported once on entry and once on exit; repeated errors while a state is active add nothing. Events are reported per occurrence, except `0x0431`/`0x0432`: they are counted and reported once a day, only when the count is not 0. After every boot, once after the join, `0x0540` and `0x0541` leave in one frame.
 
-Entries are urgent or normal. Urgent: boot info (`0x0540`-`0x0542`, `0x0544`), status report `0x0545`, DevNonce `0x0546`, rejoin `0x0430`, part not found (`0x01`), supply (`0x03`) and command acknowledgements (`0x06`). They make a frame due with the next regular uplink. Everything else (read errors, NVM, the daily counters, overflow) waits until an hour has passed since the last fault frame, or rides along with an urgent one. A frame carries up to 8 entries, so a burst costs one uplink.
+Entries are urgent or normal. Urgent: boot info (`0x0540`-`0x0542`, `0x0544`), status report `0x0545`, DevNonce `0x0546`, factory thresholds `0x0547`, rejoin `0x0430`, part not found (`0x01`), supply (`0x03`) and command acknowledgements (`0x06`). They make a frame due with the next regular uplink. Everything else (read errors, NVM, the daily counters, overflow) waits until an hour has passed since the last fault frame, or rides along with an urgent one. A frame carries up to 8 entries, so a burst costs one uplink.
 
 A part whose read errors open again within 6 h of its last report is flapping: the new open is reported, but "resolved" follows only after 6 h of good reads, and its detail counts every failed read since the open. One open and close per part and 6 h, at most one more open.
 

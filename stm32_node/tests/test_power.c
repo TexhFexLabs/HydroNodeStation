@@ -163,13 +163,29 @@ int main(void)
     assert(PowerPolicy_Validate(&(power_thresholds_t){3500,3300,3200,3900}));
     assert(PowerPolicy_Validate(&(power_thresholds_t){3350,3300,3250,3400}));   /* smallest gaps */
     assert(!PowerPolicy_Validate(&(power_thresholds_t){3500,3300,2799,3600}));  /* below 2800 */
-    assert(!PowerPolicy_Validate(&(power_thresholds_t){4201,3300,3200,3800}));  /* above 4200 */
+    assert(!PowerPolicy_Validate(&(power_thresholds_t){4101,3300,3200,3800}));  /* above 4100 (backend LiPo) */
+    assert(PowerPolicy_Validate(&(power_thresholds_t){4100,4000,3950,4100}));
+    /* The lockout downlink of 2.2.1 (save 4200, recovery 4100, standby 4050, resume 4200) is refused. */
+    assert(!PowerPolicy_Validate(&(power_thresholds_t){4200,4100,4050,4200}));
+    /* Lockout count: seconds at or above the factory resume, tagged word,
+     * cleared by a low reading, kept by an invalid one, saturating. */
+    assert(PowerPolicy_LockoutSeconds(0U) == 0U && PowerPolicy_LockoutSeconds(12345U) == 0U);
+    uint32_t w = 0U;
+    for (int h = 0; h < 71; h++) w = PowerPolicy_LockoutAdd(w, 3900, true, 3600U);
+    assert(PowerPolicy_LockoutSeconds(w) == 71U * 3600U && PowerPolicy_LockoutSeconds(w) < POWER_LOCKOUT_S);
+    w = PowerPolicy_LockoutAdd(w, 65535, false, 3600U); assert(PowerPolicy_LockoutSeconds(w) == 71U * 3600U);
+    w = PowerPolicy_LockoutAdd(w, POWER_DEFAULT_RESUME_MV, true, 3600U); assert(PowerPolicy_LockoutSeconds(w) >= POWER_LOCKOUT_S);
+    w = PowerPolicy_LockoutAdd(w, POWER_DEFAULT_RESUME_MV - 1U, true, 3600U); assert(PowerPolicy_LockoutSeconds(w) == 0U);
+    w = PowerPolicy_LockoutAdd(w, 3900, true, UINT32_MAX); w = PowerPolicy_LockoutAdd(w, 3900, true, 10U);
+    assert(PowerPolicy_LockoutSeconds(w) == 0x00FFFFFFU);
+    /* Old resume words above 4100 fall back to the default. */
+    assert(PowerPolicy_UnpackResume(PowerPolicy_PackResume(4200))==POWER_DEFAULT_RESUME_MV);
     /* Resume through Standby: tagged backup word, default for anything else. */
     assert(PowerPolicy_UnpackResume(PowerPolicy_PackResume(3550))==3550);
     assert(PowerPolicy_UnpackResume(0U)==POWER_DEFAULT_RESUME_MV);
     assert(PowerPolicy_UnpackResume(3550U)==POWER_DEFAULT_RESUME_MV);
     assert(PowerPolicy_UnpackResume(PowerPolicy_PackResume(9000))==POWER_DEFAULT_RESUME_MV);
-    puts("Power: own thresholds, save hysteresis at Save + 150, validation rules and Standby resume word passed");
+    puts("Power: own thresholds, save hysteresis at Save + 150, validation rules (4100 mV limit), lockout count and Standby resume word passed");
     puts("Power: two readings in a row before SAVE/RECOVERY, single load dips ignored passed");
     puts("Power: low voltage, missing readings never RECOVERY (unknown after 3 over 180 s = SAVE plan), hysteresis, restart stability, seconds wrap, adaptive measurement plan and standby entry passed");
 }

@@ -51,6 +51,9 @@ function faultEntry(code, detail) {
   } else if (base === 0x0546) {
     entry.text = detail === 0 ? "DevNonces used up, joins stopped" : "DevNonces running out, " + detail + " left";
     entry.nonces_left = detail;
+  } else if (base === 0x0547) {
+    entry.text = "Factory battery thresholds restored after " + detail + " h off the air with a charged cell";
+    entry.hours = detail;
   } else if (base === 0x0614) {
     entry.text = "Device settings " + (SETTINGS_RESULTS[detail] || "result " + detail);
   } else if (category === 6) {

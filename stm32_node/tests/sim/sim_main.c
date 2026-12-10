@@ -232,9 +232,12 @@ static void setup(uint64_t seed, double years)
             {7, "140B02580D7A0CB20C1C0DDE5105", 1},      /* save tier 81 %: out of range */
             {8, "1400", 1}, {9, "10", 1}, {10, "100014", 1}, {11, "10FFFF", 1},
             {12, "99", 4}, {13, "12", 0}, {14, "11", -1}, {15, "1000B4", 0},
-            /* save 4150 mV pushes a charged cell into SAVE; commands in SAVE */
-            {20, "140C00B410360E740E100F3C0000", 0},
-            {20.3, "12", 0}, {20.4, "11", 2}, {20.5, "1000B4", 0},
+            /* save 4150 mV: above the backend's LiPo limit, refused (2.2.2);
+             * save 4100 mV is the highest valid value. A cell charged to
+             * 4.15 V stays above it, so the fan cleaning depends on the mode. */
+            {20, "140C00B410360E740E100F3C0000", 1},
+            {20.2, "140C00B410040E740E100F3C0000", 0},
+            {20.3, "12", 0}, {20.4, "11", -1}, {20.5, "1000B4", 0},
             {21, "140D00B40DAC0CE40C800E100000", -1},    /* defaults again, tiers off */
             {40, "140E00B40DAC0CE40C800E101E0F", -1},
             {41, "FF", -1},
