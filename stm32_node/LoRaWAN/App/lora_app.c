@@ -1178,8 +1178,7 @@ static void ProcessSensorEvents(void)
   int32_t result = 0;
   if (pending & EVENT_SPS_STOP)
   {
-    result |= SPS30_StopMeasurement();
-    result |= SPS30_Sleep();
+    result |= EnvSensors_StopSps30();
     BatteryLoadUntil(BATTERY_SETTLE_S);
   }
   /* Do not start a stale premeasurement after its intended uplink. */
@@ -1708,8 +1707,7 @@ static void SendTxData(uint8_t port)
   if (!installing && !PowerPolicy_MeasuresUv(power_policy.mode)) { sensor_flags |= SENSOR_FLAG_NO_UV; }
   if ((planned & POWER_MEASURE_PM) && !(sensor_flags & SENSOR_FLAG_SPS30))
   {
-    (void)SPS30_StopMeasurement();
-    (void)SPS30_Sleep();
+    (void)EnvSensors_StopSps30();
     BatteryLoadUntil(BATTERY_SETTLE_S);
   }
 
@@ -1778,11 +1776,8 @@ static void SendTxData(uint8_t port)
 
     if (!cleaning_triggered)
     {
-      if (SPS30_StopMeasurement() != SPS30_STATUS_OK || SPS30_Sleep() != SPS30_STATUS_OK)
-      {
-        (void)I2C2_RecoverBus();
-        (void)SPS30_Init();
-      }
+      /* A stuck SPS30 loses its rail here; the next start powers it again. */
+      if (EnvSensors_StopSps30() != 0) (void)I2C2_RecoverBus();
       BatteryLoadUntil(BATTERY_SETTLE_S);
     }
   }
@@ -1929,6 +1924,7 @@ static void processRxData(const uint8_t *payload, uint8_t size, const smtc_modem
 
       APP_LOG(TS_ON, VLEVEL_M, "Message: Trigger SPS30 fan cleaning\r\n");
 
+      EnvSensors_Sps30PowerUp();
       if (SPS30_AcquireBus() != SPS30_STATUS_OK)
       {
         APP_LOG(TS_ON, VLEVEL_M, "SPS30 bus acquire failed\r\n");
@@ -1969,8 +1965,7 @@ static void processRxData(const uint8_t *payload, uint8_t size, const smtc_modem
 
       if ((cleaning_started == false) && (measurement_started == true))
       {
-        (void)SPS30_StopMeasurement();
-        (void)SPS30_Sleep();
+        (void)EnvSensors_StopSps30();
       }
 
       (void)SPS30_ReleaseBus();
