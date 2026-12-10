@@ -862,15 +862,15 @@ static void UpdateBoardTemperature(void)
 }
 
 /* Supply states on fPort 99: SAVE 0x0320, RECOVERY 0x0321, MINIMAL 0x0322 and
- * three invalid readings 0x0323, each on entry and on exit, with the battery
- * voltage. */
+ * voltage unknown 0x0323 (3 invalid readings over 3 minutes), each on entry
+ * and on exit, with the battery voltage. */
 static void ReportPower(void)
 {
   uint16_t mv = (battery_sample.valid & SENSOR_VALID_BATTERY) ? battery_sample.battery_voltage : 0xFFFFU;
   Fault_SetState(FAULT_CODE(FAULT_CAT_SUPPLY, FAULT_SUPPLY_SAVE), power_policy.mode == POWER_SAVE, mv);
   Fault_SetState(FAULT_CODE(FAULT_CAT_SUPPLY, FAULT_SUPPLY_RECOVERY), power_policy.mode == POWER_RECOVERY, mv);
   Fault_SetState(FAULT_CODE(FAULT_CAT_SUPPLY, FAULT_SUPPLY_MINIMAL), power_policy.mode == POWER_MINIMAL, mv);
-  Fault_SetState(FAULT_CODE(FAULT_CAT_SUPPLY, FAULT_SUPPLY_INVALID), power_policy.failures >= 3U, mv);
+  Fault_SetState(FAULT_CODE(FAULT_CAT_SUPPLY, FAULT_SUPPLY_INVALID), power_policy.unknown, mv);
 }
 
 static void ReportNvm(void)
@@ -1086,7 +1086,8 @@ static void ProcessSensorEvents(void)
   /* Do not start a stale premeasurement after its intended uplink. */
   if ((int32_t)(SysTimeGetMcuTime().Seconds - next_measurement_at) >= 0)
     pending &= EVENT_SPS_STOP;
-  if (!(battery_sample.valid & SENSOR_VALID_BATTERY)) return;
+  /* A reading that just failed is no low voltage: the mode decides. An
+   * unknown voltage for minutes means the SAVE plan, which has no PM. */
   if (SCD41_ENABLED && (pending & EVENT_SCD_START))
     result |= EnvSensors_StartPreMeasurement(SENSOR_FLAG_CO2);
   if (SCD41_ENABLED && (pending & EVENT_SCD_RESTART))
@@ -1547,12 +1548,9 @@ static void SendTxData(uint8_t port)
   ReadBattery();
   ServicePower();
   if (power_policy.mode == POWER_RECOVERY) return;
-  if (!(battery_sample.valid & SENSOR_VALID_BATTERY))
-  {
-    (void)smtc_modem_alarm_start_timer(POWER_CHECK_S);
-    Runtime_ExpectProgress(POWER_CHECK_S + 120U);
-    return;
-  }
+  /* An unreadable battery still sends (battery field missing): only a low
+   * voltage takes the station off the air, and the backend has to learn
+   * about the gauge (2.2.2). */
   ReportNvm();
   /* Installation rounds send port 2 only and leave the round counter alone,
    * so the normal cycle starts fresh afterwards. */
@@ -1632,7 +1630,7 @@ static void SendTxData(uint8_t port)
     bool cleaning_triggered = false;
 
     if (((current_time_s - last_sps30_clean_timestamp) > (SPS30_FAN_CLEAN_INTERVAL_HOURS * 3600U)) &&
-        (sensor_data.battery_voltage > 4120))
+        (sensor_data.valid & SENSOR_VALID_BATTERY) && (sensor_data.battery_voltage > 4120))
     {
       APP_LOG(TS_OFF, VLEVEL_M, "Manual SPS30 fan cleaning (VBat=%u mV)\r\n", (unsigned)sensor_data.battery_voltage);
       if (SPS30_StartFanCleaning() == SPS30_STATUS_OK)

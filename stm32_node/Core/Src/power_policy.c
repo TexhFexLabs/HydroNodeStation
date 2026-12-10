@@ -91,18 +91,29 @@ void PowerPolicy_Update(power_policy_t *p, uint16_t mv, bool valid, uint32_t now
 {
     if (!valid)
     {
-        /* A missing reading is no undervoltage: it never leads to Standby,
-         * and it breaks a row of low readings. */
+        /* A missing reading is no undervoltage: it never leads to RECOVERY
+         * or Standby, and it breaks a row of low readings. The station keeps
+         * the network; only after a while does it fall back to the SAVE plan.
+         * RECOVERY (a boot without a reading included) is left only on valid
+         * readings at or above resume. */
         p->low = 0;
         p->standby = false;
         p->stable = 0;
         p->below_save = 0;
         p->below_recovery = 0;
-        if (p->failures < 3U) { p->failures++; }
-        if (p->failures >= 3U) { p->mode = POWER_RECOVERY; }
+        if (p->failures == 0U) { p->failed_since = now; }
+        p->failures = count_up(p->failures);
+        if (p->mode != POWER_RECOVERY && p->failures >= POWER_UNKNOWN_READINGS &&
+            (uint32_t)(now - p->failed_since) >= POWER_UNKNOWN_AFTER_S)
+        {
+            p->unknown = true;
+            p->voltage_mode = POWER_SAVE;
+            p->mode = running_mode(p);
+        }
         return;
     }
     p->failures = 0;
+    p->unknown = false;
     p->below_save = mv < p->th.save ? count_up(p->below_save) : 0U;
     p->below_recovery = mv < p->th.recovery ? count_up(p->below_recovery) : 0U;
     p->low = mv < p->th.standby ? count_up(p->low) : 0U;

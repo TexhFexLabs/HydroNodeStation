@@ -7,7 +7,13 @@
  *   NORMAL -> SAVE      POWER_CONFIRM_READINGS valid readings below save in a
  *                       row, back at save + POWER_SAVE_EXIT_MV
  *   -> RECOVERY         POWER_CONFIRM_READINGS valid readings below recovery in
- *                       a row (or 3 invalid readings), radio off
+ *                       a row, radio off. Only a low voltage does this.
+ *   voltage unknown     POWER_UNKNOWN_READINGS invalid readings in a row over
+ *                       at least POWER_UNKNOWN_AFTER_S: SAVE plan (no PM, no
+ *                       flash writes since nvm_port reads the gauge itself),
+ *                       still on air, 0x0323 open (firmware 2.2.2; before, it
+ *                       went to RECOVERY and a 20-second bus disturbance or a
+ *                       dead gauge took the station off the network)
  *   RECOVERY -> Standby two valid readings below standby in a row
  *   RECOVERY -> running resume or more, stable for POWER_RESTART_STABLE_S
  * Validate against the actual cell and its protection circuit. */
@@ -52,6 +58,8 @@ typedef struct { uint8_t save, minimal; } power_soc_t;
  * a setting, so a low recovery threshold never weakens it. */
 #define POWER_FLASH_WRITE_MIN_MV    3300U
 #define POWER_RESTART_STABLE_S 60U
+#define POWER_UNKNOWN_READINGS 3U
+#define POWER_UNKNOWN_AFTER_S  180U
 #define POWER_CHECK_S 60U
 /* The values are the mode byte of the settings report (fPort 6); 3 is
  * Standby on the backend side. */
@@ -67,9 +75,11 @@ typedef struct {
     power_tier_t tier;
     uint16_t soc_x100;
     uint32_t recovery_since;
+    uint32_t failed_since;   /* first invalid reading of the current row */
     uint8_t stable, failures, low, below_save, below_recovery;
     uint8_t soc_save_count, soc_minimal_count, soc_failures;
     bool standby;
+    bool unknown;            /* voltage unknown for a while: SAVE plan, 0x0323 */
 } power_policy_t;
 bool PowerPolicy_Validate(const power_thresholds_t *t);
 bool PowerPolicy_ValidateSoc(const power_soc_t *s);

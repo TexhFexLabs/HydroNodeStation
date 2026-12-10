@@ -62,16 +62,16 @@ The measurement plan follows the battery: the voltage thresholds and, since firm
 | Mode | Enter | Leave | Interval | CO2 | PM | UV | Radio |
 |---|---|---|---|---|---|---|---|
 | NORMAL | | | 180 s | every 5th round | every 10th round | yes | yes |
-| SAVE | below Save (3500 mV) or charge at or below 25 % | Save + 150 (3650 mV) and charge at 30 % or more | 2 × interval | every 10th round (hourly) | no | yes | yes |
+| SAVE | below Save (3500 mV), charge at or below 25 %, or voltage unknown (3 invalid readings over 3 minutes) | Save + 150 (3650 mV) and charge at 30 % or more | 2 × interval | every 10th round (hourly) | no | yes | yes |
 | MINIMAL | charge at or below 10 % | charge at 15 % or more (then SAVE until 30 %) | interval, at least 900 s | no | no | no | yes |
-| RECOVERY | below Recovery (3300 mV) or 3 invalid readings | Resume (3600 mV) stable for 60 s | none | no | no | no | off |
+| RECOVERY | below Recovery (3300 mV); also a boot without a valid reading | Resume (3600 mV) stable for 60 s | none | no | no | no | off |
 | Standby | in RECOVERY, 2 valid readings in a row below Standby (3200 mV) | wake-up every 60 min, boot at Resume (3600 mV) or more | none | no | no | off |
 
 The station checks new thresholds against the same rules as the backend: every value 2800 to 4200 mV, Standby at least 50 mV below Recovery, Recovery at least 50 mV below Save, Resume at least 100 mV above Recovery and at most 400 mV above Save. Charge tiers: each 0 (off) or 5 to 80 %, with both on the minimal tier at least 5 % below the save tier.
 
 Why 25 % and 10 %: the cell holds about 1050 mAh (December 2026, from charge against solar current), NORMAL takes about 50 mAh a day and the SPS30 about 40 % of it. At 25 % about 260 mAh are left, which keeps temperature, humidity, pressure and hourly CO2 running for about ten grey days; at 10 % the rest keeps the weather values for about four more days before the voltage takes over. Readings while the SPS30 fan runs never count (it pulls a cold cell 150 to 280 mV down).
 
-The battery is checked every 60 s. An invalid reading never leads into Standby: a missing measurement is no undervoltage. Mode changes are reported on fPort 99 (`0x0320`/`0x8320` SAVE, `0x0322`/`0x8322` MINIMAL, `0x0321`/`0x8321` RECOVERY). RECOVERY entry and exit leave together once the radio is back.
+The battery is checked every 60 s. An invalid reading never leads into RECOVERY or Standby: a missing measurement is no undervoltage (firmware 2.2.2; up to 2.2.1 three invalid readings meant RECOVERY, so a 20-second bus disturbance across the readings at T−16.5, −12, −6 s and T took the station off the network, and a dead gauge silenced it for as long as it was dead). Three or more invalid readings spanning at least 3 minutes open `0x0323` and switch to the SAVE plan: the station keeps sending with the battery field missing, without PM and without flash writes (those need a valid reading of 3300 mV or more, so downlink `14` answers 3 and a rejoin waits for the gauge). The first valid reading closes `0x0323`. Mode changes are reported on fPort 99 (`0x0320`/`0x8320` SAVE, `0x0322`/`0x8322` MINIMAL, `0x0321`/`0x8321` RECOVERY). RECOVERY entry and exit leave together once the radio is back.
 
 Standby turns off everything except VCC, the RTC with its LSE and the fuel gauge. The INA226 is shut down, the RF switch is off, and the EN pins float so the 1 MΩ pull-downs switch off the 5 V and 3V3SWITCHABLE rails. Waking up is a reset: the boot sees `PWR_FLAG_SB`, reads only the MAX17048, and goes back to Standby below Resume. Standby keeps Resume in the RTC backup register DR8, so these hourly checks never read flash. The full boot afterwards reports `0x0540` with reason 8.
 
@@ -221,7 +221,7 @@ Parts for `0x01`/`0x02`: `0x01` SHT45, `0x02` BMP390, `0x03` LTR390, `0x04` SCD4
 | `0x0320` | SAVE | battery mV |
 | `0x0321` | RECOVERY | battery mV |
 | `0x0322` | MINIMAL (firmware 2.2.1) | battery mV |
-| `0x0323` | Battery reading invalid | battery mV or `0xFFFF` |
+| `0x0323` | Battery voltage unknown: 3 invalid readings over at least 3 minutes (SAVE plan, still on air) | battery mV or `0xFFFF` |
 | `0x0430` | Rejoined after the link check | days without an answer |
 | `0x0431` | Uplink not sent (TX done "not sent"), once a day | count in that day |
 | `0x0432` | Uplink request rejected (not BUSY/NO_TIME), once a day | count in that day |

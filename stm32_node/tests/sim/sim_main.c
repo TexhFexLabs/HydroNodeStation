@@ -406,13 +406,16 @@ static void analyse(double years)
     /* A dead gauge is no reason to stop sending: days with the gauge gone
      * all day long and a gateway must still carry regular uplinks, and the
      * backend must learn about the gauge. */
+    bool was_gone = false;
     for (uint32_t d = 1; d + 1 < (uint32_t)(W->end_ms / DAY) && d < SIM_MAX_DAYS; ++d)
     {
-        bool gone = true;
+        bool gone = true, first;
         for (uint64_t x = d * DAY; x < (d + 1) * DAY; x += HOUR)
             if (scen_component(C_GAUGE, x).mode != CS_GONE || !scen_gateway_up(x) || scen_modem_mode(x) != 0) gone = false;
+        first = gone && !was_gone;
+        was_gone = gone;
         if (gone && W->ul_per_day[d] == 0) { fail("no regular uplink on day %u while only the gauge was gone", d); break; }
-        if (gone && find_entry(FAULT_CODE(FAULT_CAT_READ_ERROR, FAULT_COMP_MAX17048), d * DAY - DAY, (d + 2) * DAY, NULL) < 0 &&
+        if (first && find_entry(FAULT_CODE(FAULT_CAT_READ_ERROR, FAULT_COMP_MAX17048), d * DAY - DAY, (d + 2) * DAY, NULL) < 0 &&
             find_entry(FAULT_CODE(FAULT_CAT_NOT_FOUND, FAULT_COMP_MAX17048), d * DAY - DAY, (d + 2) * DAY, NULL) < 0 &&
             find_entry(FAULT_CODE(FAULT_CAT_SUPPLY, FAULT_SUPPLY_INVALID), d * DAY - DAY, (d + 2) * DAY, NULL) < 0)
         { fail("gauge gone on day %u but the backend got no 0x0106/0x0206/0x0323", d); break; }

@@ -56,7 +56,7 @@ assert.equal(f.length,8);
 assert.equal(f[0].text,'BMP390 not found at start');assert.equal(f[0].i2c_address,0x77);
 assert.equal(f[1].resolved,true);assert.equal(f[1].text,'SPS30 reads again');assert.equal(f[1].part,'SPS30');assert.equal(f[1].detail,7);
 assert.equal(f[2].battery_mv,3500);assert.equal(f[2].state,true);
-assert.equal(f[3].battery_mv,null);assert.equal(f[3].text,'Battery reading invalid');
+assert.equal(f[3].battery_mv,null);assert.equal(f[3].text,'Battery voltage unknown');
 assert.equal(f[4].text,'Command 0x10 executed');assert.equal(f[5].text,'Command 0xAB unknown command');
 assert.equal(f[6].text,'Fault queue overflow');assert.equal(f[7].text,'Code 0x0799, detail 5');
 assert.ok(decodeUplink({fPort:99,bytes:[1,2,0,119,0,0]}).errors);

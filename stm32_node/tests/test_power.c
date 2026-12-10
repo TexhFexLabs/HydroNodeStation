@@ -18,8 +18,32 @@ int main(void)
     PowerPolicy_Update(&p,3700,true,110);
     PowerPolicy_Update(&p,3700,true,169); assert(p.mode==POWER_RECOVERY);
     PowerPolicy_Update(&p,3700,true,170); assert(p.mode==POWER_NORMAL);
-    for(int i=0;i<3;i++) PowerPolicy_Update(&p,65535,false,180+i);
-    assert(p.mode==POWER_RECOVERY);
+    /* Invalid readings (2.2.2): never RECOVERY. A 20-second bus disturbance
+     * (readings at T-16.5, T-12, T-6, T) changes nothing; three or more over
+     * 3 minutes mean "voltage unknown": SAVE plan, still on air. */
+    for(int i=0;i<4;i++) { PowerPolicy_Update(&p,65535,false,180+6*i); assert(p.mode==POWER_NORMAL && !p.unknown); }
+    PowerPolicy_Update(&p,3700,true,240); assert(p.mode==POWER_NORMAL && p.failures==0);
+    for(int i=0;i<3;i++) { PowerPolicy_Update(&p,65535,false,300+60*i); assert(p.mode==POWER_NORMAL && !p.unknown); }
+    PowerPolicy_Update(&p,65535,false,480); assert(p.mode==POWER_SAVE && p.unknown);       /* 4 readings, 180 s */
+    for(uint32_t t=540;t<5*86400;t+=60) PowerPolicy_Update(&p,65535,false,t);
+    assert(p.mode==POWER_SAVE && p.unknown && !p.standby);                                 /* days dead: no RECOVERY */
+    PowerPolicy_Update(&p,3600,true,5*86400); assert(p.mode==POWER_SAVE && !p.unknown);    /* SAVE exit hysteresis */
+    PowerPolicy_Update(&p,3650,true,5*86400+60); assert(p.mode==POWER_NORMAL);
+    /* Unknown, then a real low voltage: RECOVERY needs the two valid readings. */
+    for(int i=0;i<5;i++) PowerPolicy_Update(&p,65535,false,6*86400+60*i);
+    assert(p.unknown);
+    PowerPolicy_Update(&p,3250,true,6*86400+400); assert(p.mode==POWER_SAVE);
+    PowerPolicy_Update(&p,3250,true,6*86400+460); assert(p.mode==POWER_RECOVERY);
+    /* In RECOVERY invalid readings keep it there and break the stable row. */
+    PowerPolicy_Update(&p,3700,true,6*86400+500);
+    for(int i=0;i<5;i++) { PowerPolicy_Update(&p,65535,false,6*86400+520+60*i); assert(p.mode==POWER_RECOVERY && !p.unknown); }
+    PowerPolicy_Update(&p,3700,true,6*86400+900); assert(p.mode==POWER_RECOVERY);
+    PowerPolicy_Update(&p,3700,true,6*86400+960); assert(p.mode==POWER_NORMAL);
+    /* Seconds wrap inside a row of invalid readings. */
+    PowerPolicy_Update(&p,65535,false,UINT32_MAX-100);
+    PowerPolicy_Update(&p,65535,false,UINT32_MAX-10);
+    PowerPolicy_Update(&p,65535,false,40); assert(!p.unknown);
+    PowerPolicy_Update(&p,65535,false,90); assert(p.unknown && p.mode==POWER_SAVE);
     PowerPolicy_Init(&p,&DEF,65535,false); assert(p.mode==POWER_RECOVERY);
     PowerPolicy_Update(&p,3700,true,UINT32_MAX-30);
     PowerPolicy_Update(&p,3700,true,30); assert(p.mode==POWER_NORMAL);
@@ -147,5 +171,5 @@ int main(void)
     assert(PowerPolicy_UnpackResume(PowerPolicy_PackResume(9000))==POWER_DEFAULT_RESUME_MV);
     puts("Power: own thresholds, save hysteresis at Save + 150, validation rules and Standby resume word passed");
     puts("Power: two readings in a row before SAVE/RECOVERY, single load dips ignored passed");
-    puts("Power: low voltage, missing readings, hysteresis, restart stability, seconds wrap, adaptive measurement plan and standby entry passed");
+    puts("Power: low voltage, missing readings never RECOVERY (unknown after 3 over 180 s = SAVE plan), hysteresis, restart stability, seconds wrap, adaptive measurement plan and standby entry passed");
 }
