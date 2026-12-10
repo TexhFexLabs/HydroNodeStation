@@ -16,10 +16,24 @@ bool PowerPolicy_Validate(const power_thresholds_t *t)
            resume <= save + POWER_RESUME_ABOVE_SAVE_MV;
 }
 
+bool PowerPolicy_ValidateSoc(const power_soc_t *s)
+{
+    const uint8_t v[] = {s->save, s->minimal};
+    for (unsigned i = 0; i < sizeof v / sizeof v[0]; ++i)
+    {
+        if (v[i] != 0U && (v[i] < POWER_SOC_MIN_PCT || v[i] > POWER_SOC_MAX_PCT)) return false;
+    }
+    return s->save == 0U || s->minimal == 0U || (uint32_t)s->minimal + POWER_SOC_GAP_PCT <= s->save;
+}
+
 void PowerPolicy_Init(power_policy_t *p, const power_thresholds_t *t, uint16_t mv, bool valid)
 {
     *p = (power_policy_t){.th = *t,
-                          .mode = (valid && mv >= t->resume) ? POWER_NORMAL : POWER_RECOVERY};
+                          .soc = POWER_DEFAULT_SOC,
+                          .mode = (valid && mv >= t->resume) ? POWER_NORMAL : POWER_RECOVERY,
+                          .voltage_mode = POWER_NORMAL,
+                          .tier = POWER_TIER_NONE,
+                          .soc_x100 = POWER_SOC_UNKNOWN};
 }
 
 void PowerPolicy_SetThresholds(power_policy_t *p, const power_thresholds_t *t)
@@ -27,29 +41,79 @@ void PowerPolicy_SetThresholds(power_policy_t *p, const power_thresholds_t *t)
     p->th = *t;
 }
 
+void PowerPolicy_SetSoc(power_policy_t *p, const power_soc_t *s)
+{
+    p->soc = *s;
+}
+
+static uint8_t count_up(uint8_t n) { return n < UINT8_MAX ? (uint8_t)(n + 1U) : n; }
+
+void PowerPolicy_GaugeReading(power_policy_t *p, uint16_t soc_x100)
+{
+    if (soc_x100 > 10000U)
+    {
+        /* Unknown charge: the tier holds for two readings, then the voltage
+         * alone decides, so a dead gauge never pins the station. */
+        p->soc_x100 = POWER_SOC_UNKNOWN;
+        p->soc_save_count = 0;
+        p->soc_minimal_count = 0;
+        if (p->soc_failures < 3U) { p->soc_failures++; }
+        if (p->soc_failures >= 3U) { p->tier = POWER_TIER_NONE; }
+        return;
+    }
+    p->soc_failures = 0;
+    p->soc_x100 = soc_x100;
+    const uint32_t save = p->soc.save, minimal = p->soc.minimal, soc = soc_x100;
+    bool at_save = save != 0U && soc <= save * 100U;
+    bool at_minimal = minimal != 0U && soc <= minimal * 100U;
+    p->soc_save_count = at_save ? count_up(p->soc_save_count) : 0U;
+    p->soc_minimal_count = at_minimal ? count_up(p->soc_minimal_count) : 0U;
+    power_tier_t t = p->tier;
+    /* Leave a tier only well above its level; MINIMAL steps down to SAVE first. */
+    if (t == POWER_TIER_MINIMAL && (minimal == 0U || soc >= (minimal + POWER_SOC_EXIT_PCT) * 100U))
+        t = POWER_TIER_SAVE;
+    if (t == POWER_TIER_SAVE && (save == 0U || soc >= (save + POWER_SOC_EXIT_PCT) * 100U))
+        t = POWER_TIER_NONE;
+    if (t < POWER_TIER_SAVE && p->soc_save_count >= POWER_CONFIRM_READINGS) t = POWER_TIER_SAVE;
+    if (p->soc_minimal_count >= POWER_CONFIRM_READINGS) t = POWER_TIER_MINIMAL;
+    p->tier = t;
+}
+
+/* Running mode: the stricter of what the voltage and the charge ask for. */
+static power_mode_t running_mode(const power_policy_t *p)
+{
+    if (p->tier == POWER_TIER_MINIMAL) return POWER_MINIMAL;
+    if (p->tier == POWER_TIER_SAVE || p->voltage_mode == POWER_SAVE) return POWER_SAVE;
+    return POWER_NORMAL;
+}
+
 void PowerPolicy_Update(power_policy_t *p, uint16_t mv, bool valid, uint32_t now)
 {
     if (!valid)
     {
-        /* A missing reading is no undervoltage: it never leads to Standby. */
+        /* A missing reading is no undervoltage: it never leads to Standby,
+         * and it breaks a row of low readings. */
         p->low = 0;
         p->standby = false;
         p->stable = 0;
+        p->below_save = 0;
+        p->below_recovery = 0;
         if (p->failures < 3U) { p->failures++; }
         if (p->failures >= 3U) { p->mode = POWER_RECOVERY; }
         return;
     }
     p->failures = 0;
-    if (mv < p->th.recovery)
+    p->below_save = mv < p->th.save ? count_up(p->below_save) : 0U;
+    p->below_recovery = mv < p->th.recovery ? count_up(p->below_recovery) : 0U;
+    p->low = mv < p->th.standby ? count_up(p->low) : 0U;
+    if (mv < p->th.recovery &&
+        (p->mode == POWER_RECOVERY || p->below_recovery >= POWER_CONFIRM_READINGS))
     {
         p->mode = POWER_RECOVERY;
         p->stable = 0;
-        if (mv < p->th.standby) { if (p->low < 2U) { p->low++; } }
-        else { p->low = 0; }
         p->standby = p->low >= 2U;
         return;
     }
-    p->low = 0;
     p->standby = false;
     uint32_t save_exit = (uint32_t)p->th.save + POWER_SAVE_EXIT_MV;
     if (p->mode == POWER_RECOVERY)
@@ -57,10 +121,18 @@ void PowerPolicy_Update(power_policy_t *p, uint16_t mv, bool valid, uint32_t now
         if (mv < p->th.resume) { p->stable = 0; return; }
         if (!p->stable) { p->stable = 1; p->recovery_since = now; }
         if ((uint32_t)(now - p->recovery_since) >= POWER_RESTART_STABLE_S)
-        { p->mode = mv >= save_exit ? POWER_NORMAL : POWER_SAVE; }
+        {
+            p->voltage_mode = mv >= save_exit ? POWER_NORMAL : POWER_SAVE;
+            p->mode = running_mode(p);
+        }
+        return;
     }
-    else if (mv < p->th.save) { p->mode = POWER_SAVE; }
-    else if (mv >= save_exit) { p->mode = POWER_NORMAL; }
+    if (mv < p->th.save)
+    {
+        if (p->below_save >= POWER_CONFIRM_READINGS) { p->voltage_mode = POWER_SAVE; }
+    }
+    else if (mv >= save_exit) { p->voltage_mode = POWER_NORMAL; }
+    p->mode = running_mode(p);
 }
 
 uint32_t PowerPolicy_PackResume(uint16_t resume_mv)
@@ -93,5 +165,12 @@ uint8_t PowerPolicy_Measurements(power_mode_t mode, uint8_t round)
 
 uint32_t PowerPolicy_Interval(power_mode_t mode, uint32_t base_s)
 {
-    return (mode == POWER_SAVE) ? 2U * base_s : base_s;
+    if (mode == POWER_SAVE) return 2U * base_s;
+    if (mode == POWER_MINIMAL) return base_s > POWER_MINIMAL_INTERVAL_S ? base_s : POWER_MINIMAL_INTERVAL_S;
+    return base_s;
+}
+
+bool PowerPolicy_MeasuresUv(power_mode_t mode)
+{
+    return mode == POWER_NORMAL || mode == POWER_SAVE;
 }

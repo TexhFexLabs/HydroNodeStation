@@ -57,18 +57,21 @@ I2C2 on PA11 (SDA) / PA12 (SCL) carries SHT45 0x44, BMP390 0x77, LTR390 0x53, SC
 
 ### Power modes
 
-The measurement plan follows the battery. The four thresholds have defaults in `Core/Inc/power_policy.h` (starting values to validate against the installed cell and its protection circuit) and can be changed by downlink `14` since firmware 2.1. The table shows the defaults; SAVE always ends at Save + 150 mV.
+The measurement plan follows the battery: the voltage thresholds and, since firmware 2.2.1, the charge from the fuel gauge (two tiers in whole percent). All have defaults in `Core/Inc/power_policy.h` (starting values to validate against the installed cell and its protection circuit) and can be changed by downlink `14`. The table shows the defaults. Every step down needs two valid readings in a row; SAVE from the voltage ends at Save + 150 mV, a charge tier at its level + 5 %. The station runs the stricter of what the voltage and the charge ask for. RECOVERY and Standby depend on the voltage only, so a failing gauge never keeps the station in a mode (after three unreadable charges in a row the tier is dropped).
 
-| Mode | Enter | Leave | Interval | CO2 | PM | Radio |
-|---|---|---|---|---|---|---|
-| NORMAL | | | 180 s | every 5th round | every 10th round | yes |
-| SAVE | below Save (3500 mV) | Save + 150 (3650 mV) | 2 × interval | every 10th round (hourly) | no | yes |
-| RECOVERY | below Recovery (3300 mV) or 3 invalid readings | Resume (3600 mV) stable for 60 s | none | no | no | off |
+| Mode | Enter | Leave | Interval | CO2 | PM | UV | Radio |
+|---|---|---|---|---|---|---|---|
+| NORMAL | | | 180 s | every 5th round | every 10th round | yes | yes |
+| SAVE | below Save (3500 mV) or charge at or below 25 % | Save + 150 (3650 mV) and charge at 30 % or more | 2 × interval | every 10th round (hourly) | no | yes | yes |
+| MINIMAL | charge at or below 10 % | charge at 15 % or more (then SAVE until 30 %) | interval, at least 900 s | no | no | no | yes |
+| RECOVERY | below Recovery (3300 mV) or 3 invalid readings | Resume (3600 mV) stable for 60 s | none | no | no | no | off |
 | Standby | in RECOVERY, 2 valid readings in a row below Standby (3200 mV) | wake-up every 60 min, boot at Resume (3600 mV) or more | none | no | no | off |
 
-The station checks new thresholds against the same rules as the backend: every value 2800 to 4200 mV, Standby at least 50 mV below Recovery, Recovery at least 50 mV below Save, Resume at least 100 mV above Recovery and at most 400 mV above Save.
+The station checks new thresholds against the same rules as the backend: every value 2800 to 4200 mV, Standby at least 50 mV below Recovery, Recovery at least 50 mV below Save, Resume at least 100 mV above Recovery and at most 400 mV above Save. Charge tiers: each 0 (off) or 5 to 80 %, with both on the minimal tier at least 5 % below the save tier.
 
-The battery is checked every 60 s. An invalid reading never leads into Standby: a missing measurement is no undervoltage. Mode changes are reported on fPort 99 (`0x0320`/`0x8320` SAVE, `0x0321`/`0x8321` RECOVERY). RECOVERY entry and exit leave together once the radio is back.
+Why 25 % and 10 %: the cell holds about 1050 mAh (December 2026, from charge against solar current), NORMAL takes about 50 mAh a day and the SPS30 about 40 % of it. At 25 % about 260 mAh are left, which keeps temperature, humidity, pressure and hourly CO2 running for about ten grey days; at 10 % the rest keeps the weather values for about four more days before the voltage takes over. Readings while the SPS30 fan runs never count (it pulls a cold cell 150 to 280 mV down).
+
+The battery is checked every 60 s. An invalid reading never leads into Standby: a missing measurement is no undervoltage. Mode changes are reported on fPort 99 (`0x0320`/`0x8320` SAVE, `0x0322`/`0x8322` MINIMAL, `0x0321`/`0x8321` RECOVERY). RECOVERY entry and exit leave together once the radio is back.
 
 Standby turns off everything except VCC, the RTC with its LSE and the fuel gauge. The INA226 is shut down, the RF switch is off, and the EN pins float so the 1 MΩ pull-downs switch off the 5 V and 3V3SWITCHABLE rails. Waking up is a reset: the boot sees `PWR_FLAG_SB`, reads only the MAX17048, and goes back to Standby below Resume. Standby keeps Resume in the RTC backup register DR8, so these hourly checks never read flash. The full boot afterwards reports `0x0540` with reason 8.
 
@@ -121,7 +124,7 @@ Every non-empty downlink on fPort 2 is acknowledged on fPort 99 as code `0x06CC`
 | 5 | the modem did not accept the fPort 5 reply (`12`, up to 2.1.0) |
 | 6 | execution failed (`11`: SPS30 did not respond or cleaning did not start; `12`: no room in the fault queue, try again later) |
 
-### Settings (`14`, firmware 2.1)
+### Settings (`14`, firmware 2.1, charge tiers 2.2.1)
 
 | Off | Field | Type |
 |---|---|---|
@@ -132,10 +135,14 @@ Every non-empty downlink on fPort 2 is acknowledged on fPort 99 as code `0x06CC`
 | 6 | Recovery mV | u16 |
 | 8 | Standby mV | u16 |
 | 10 | Resume mV | u16 |
+| 12 | Save below charge %, 0 off (14-byte form, firmware 2.2.1) | u8 |
+| 13 | Minimal below charge %, 0 off (14-byte form, firmware 2.2.1) | u8 |
+
+The station takes 12 or 14 bytes. The 12-byte form keeps the charge tiers it runs, so an older backend never resets them. `14 07 0258 0D7A 0CB2 0C1C 0DDE 1E 0F` also sets the tiers to 30 % and 15 %.
 
 Example: `14 07 0258 0D7A 0CB2 0C1C 0DDE` sets revision 7, 600 s, Save 3450, Recovery 3250, Standby 3100 and Resume 3550 mV. A wrong length, revision 0 or a value outside the rules answers `0x0614` with result 1 and changes nothing. Otherwise the station stores everything in one flash write, uses the interval from now and the thresholds from the next battery check, and answers result 0 (or 3 when the flash write failed). In every case the settings report on fPort 6 follows, so the backend sees the values in effect. The HydroNode backend sends `14` through its downlink integration (Profile, LoRaWAN).
 
-The values live in the NVM config area next to the 2.0 interval record (one 16-byte record: version, revision, interval, four thresholds, CRC-16). A station updated from 2.0 starts with the default thresholds and its stored interval. A broken record means defaults and `0x0543` with detail 11.
+The values live in the NVM config area next to the 2.0 interval record (one 16-byte record: version, revision, interval, four thresholds, two charge tiers, CRC-16; version 2 since 2.2.1). A station updated from 2.0 starts with the default thresholds and its stored interval; one updated from 2.1 keeps its values and gets the default tiers. A broken record means defaults and `0x0543` with detail 11.
 
 ## Payloads
 
@@ -147,7 +154,7 @@ All fields are big-endian. Every port has one fixed length. Missing unsigned val
 | 3 | 32 | Base (10) + CO2 (2) + block (20) |
 | 4 | 50 | Base (10) + CO2 (2) + PM (18) + block (20) |
 | 5 | 26 | Diagnostics on request, layout in RELIABILITY.md |
-| 6 | 18 | Settings report (since firmware 2.1), below |
+| 6 | 20 | Settings report (since firmware 2.1, 18 bytes up to 2.2.0), below |
 | 99 | 4 to 32 | Faults, events, command acknowledgements |
 
 All regular ports (2, 3, and 4) carry the 20-byte solar/battery block. Port 4 carries SPS30 PM1/2.5/4/10 and NC0.5..NC10 without typical size (50 bytes <= 51 bytes DR0-DR2 in EU868).
@@ -175,20 +182,22 @@ All regular ports (2, 3, and 4) carry the 20-byte solar/battery block. Port 4 ca
 
 | Off | Field | Type |
 |---|---|---|
-| 0 | Layout version (1) | u8 |
+| 0 | Layout version (2 since firmware 2.2.1, 20 bytes; 1 was the first 18) | u8 |
 | 1 | Firmware major | u8 |
 | 2 | Firmware minor | u8 |
 | 3 | Hardware (2 = PCB 1.1) | u8 |
 | 4 | Revision (0 = factory values) | u8 |
-| 5 | Power mode (0 NORMAL, 1 SAVE, 2 RECOVERY) | u8 |
+| 5 | Power mode (0 NORMAL, 1 SAVE, 2 RECOVERY, 4 MINIMAL; 3 is Standby on the backend side) | u8 |
 | 6 | Interval s | u16 |
 | 8 | Save mV | u16 |
 | 10 | Recovery mV | u16 |
 | 12 | Standby mV | u16 |
 | 14 | Resume mV | u16 |
 | 16 | Flags: bit 0 Standby possible (IWDG_STDBY cleared), bit 1 values from the stored record, bit 2 contact counters built in | u16 |
+| 18 | Save below charge %, 0 off | u8 |
+| 19 | Minimal below charge %, 0 off | u8 |
 
-Example with the factory values on firmware 2.2: `01 02 02 02 00 00 012C 0DAC 0CE4 0C80 0E10 0001`.
+Example with the factory values on firmware 2.2: `02 02 02 02 00 00 012C 0DAC 0CE4 0C80 0E10 0001 19 0A`.
 
 Firmware 1.x frames (port 2 with 10 bytes, port 3 with 12) still decode without the block, so a station keeping its DevEUI stays readable during the swap. Port 2 grows from 10 to 30 bytes; at SF12 an uplink takes about 1.5 s instead of 1.0 s, so the TTN fair use (30 s uplink airtime per day) gets tight at 180 s on poor links.
 
@@ -211,6 +220,7 @@ Parts for `0x01`/`0x02`: `0x01` SHT45, `0x02` BMP390, `0x03` LTR390, `0x04` SCD4
 |---|---|---|
 | `0x0320` | SAVE | battery mV |
 | `0x0321` | RECOVERY | battery mV |
+| `0x0322` | MINIMAL (firmware 2.2.1) | battery mV |
 | `0x0323` | Battery reading invalid | battery mV or `0xFFFF` |
 | `0x0430` | Rejoined after the link check | days without an answer |
 | `0x0431` | Uplink not sent (TX done "not sent"), once a day | count in that day |

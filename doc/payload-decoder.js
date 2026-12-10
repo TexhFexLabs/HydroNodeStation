@@ -1,4 +1,4 @@
-/* HydroNodeStation decoder, firmware 2.1.1 (PCB 1.1).
+/* HydroNodeStation decoder, firmware 2.2.1 (PCB 1.1).
  * Every port has a fixed length. Ports 2 and 3 end in a 22-byte block
  * (solar, fuel gauge, board temperature, counters); port 4 is unchanged.
  * Firmware 1.x frames (port 2: 10 bytes, port 3: 12 bytes) still decode,
@@ -8,10 +8,13 @@
  * Port 5 is the diagnostic answer to command 0x12 up to firmware 2.1.0;
  * from 2.1.1 on, 0x12 answers with a status report on port 99 (0x0545).
  * Port 6 (firmware 2.1) is the settings report: interval and battery
- * thresholds in effect, 18 bytes (stm32_node/Core/Inc/device_settings.h). */
+ * thresholds in effect, 18 bytes (layout 1); layout 2 (firmware 2.2.1) adds
+ * the charge tiers in % and is 20 bytes (stm32_node/Core/Inc/device_settings.h).
+ * Power state 4 is MINIMAL (3 stays Standby). */
 const PARTS = {1: "SHT45", 2: "BMP390", 3: "LTR390", 4: "SCD41", 5: "SPS30", 6: "MAX17048",
   7: "INA226", 8: "Solar ADC", 9: "Board temperature sensor", 16: "I2C bus"};
 const EVENTS = {0x0320: "Power save mode", 0x0321: "Recovery mode, radio off",
+  0x0322: "Minimal mode, temperature, humidity and pressure only",
   0x0323: "Battery reading invalid", 0x0430: "Rejoined after the link check",
   0x0431: "Uplink not sent", 0x0432: "Uplink request rejected", 0x0540: "Restart",
   0x0541: "Firmware version", 0x0542: "LSE crystal started late", 0x0543: "NVM error",
@@ -23,7 +26,7 @@ const COMMAND_RESULTS = ["executed", "length or parameter invalid",
   "refused because of battery or power mode", "could not be saved", "unknown command",
   "reply not accepted by the modem", "execution failed"];
 const SETTINGS_RESULTS = {0: "applied", 1: "refused, values invalid", 3: "could not be saved"};
-const POWER_STATES = ["NORMAL", "SAVE", "RECOVERY", "STANDBY"];
+const POWER_STATES = ["NORMAL", "SAVE", "RECOVERY", "STANDBY", "MINIMAL"];
 
 function faultEntry(code, detail) {
   const base = code & 0x7fff, category = (code >> 8) & 0x7f, id = code & 0xff;
@@ -62,7 +65,7 @@ function faultEntry(code, detail) {
 function decodeUplink(input) {
   const bytes = input.bytes;
   const port = input.fPort;
-  const lengths = {2: [30, 32, 10], 3: [32, 34, 12], 4: [50, 32], 5: [26], 6: [18],
+  const lengths = {2: [30, 32, 10], 3: [32, 34, 12], 4: [50, 32], 5: [26], 6: [18, 20],
     99: [4, 8, 12, 16, 20, 24, 28, 32]};
   if (!Array.isArray(bytes) || !lengths[port] || !lengths[port].includes(bytes.length) ||
       bytes.some(b => !Number.isInteger(b) || b < 0 || b > 255)) {
@@ -79,12 +82,18 @@ function decodeUplink(input) {
     return {data: {entries}};
   }
   if (port === 6) {
-    if (bytes[0] !== 1) return {errors: ["Unsupported settings report layout"]};
-    return {data: {layout: bytes[0], firmware: bytes[1] + "." + bytes[2], hardware: bytes[3],
+    if (!(bytes[0] === 1 && bytes.length === 18) && !(bytes[0] === 2 && bytes.length === 20))
+      return {errors: ["Unsupported settings report layout"]};
+    const report = {layout: bytes[0], firmware: bytes[1] + "." + bytes[2], hardware: bytes[3],
       revision: bytes[4], power_state: POWER_STATES[bytes[5]] || "state " + bytes[5],
       interval_s: u16(6), save_mv: u16(8), recovery_mv: u16(10), standby_mv: u16(12),
       resume_mv: u16(14), iwdg_stdby_ok: (bytes[17] & 1) !== 0,
-      from_nvm: (bytes[17] & 2) !== 0, pulse_counters: (bytes[17] & 4) !== 0}};
+      from_nvm: (bytes[17] & 2) !== 0, pulse_counters: (bytes[17] & 4) !== 0};
+    if (bytes[0] === 2) {
+      report.save_soc_percent = bytes[18];
+      report.minimal_soc_percent = bytes[19];
+    }
+    return {data: report};
   }
   if (port === 5) {
     if (bytes[0] !== 1) return {errors: ["Unsupported diagnostic version"]};

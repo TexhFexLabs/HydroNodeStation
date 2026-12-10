@@ -46,6 +46,7 @@
 /* Supply states (category 0x03). Standby shows up as 0x0540 reason 8. */
 #define FAULT_SUPPLY_SAVE         0x20U
 #define FAULT_SUPPLY_RECOVERY     0x21U
+#define FAULT_SUPPLY_MINIMAL      0x22U  /* charge at or below the minimal tier (2.2.1) */
 #define FAULT_SUPPLY_INVALID      0x23U  /* three invalid battery readings */
 
 /* Radio events (category 0x04). */

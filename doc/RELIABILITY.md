@@ -24,12 +24,16 @@ The reproducible outage is in the STM32 LoRaWAN port: `SysTimeToMs(SysTimeGet())
 Defaults are conservative starting values for a 1S LiPo, configurable in `Core/Inc/power_policy.h`. Validate against the actual cell and load behavior.
 
 - Normal: default 180-second uplinks, CO2 every fifth and PM every tenth uplink.
-- Below 3500 mV: SAVE doubles the interval. Return to NORMAL at 3650 mV.
-- Below 3300 mV, or after three failed voltage reads: RECOVERY cancels sensor timers and radio activity. Check the battery every 60 seconds; wake briefly every at most 8 seconds for watchdog supervision.
+- Below 3500 mV on two valid readings in a row, or a gauge charge at or below 25 % twice in a row: SAVE doubles the interval and drops PM. Return to NORMAL at 3650 mV and 30 %.
+- Gauge charge at or below 10 % twice in a row: MINIMAL, temperature, humidity, pressure and the solar/gauge block every 15 minutes (or the longer base interval), no CO2, PM or UV. Leaves at 15 %. Both charge tiers are settings (downlink `14`, 0 = off).
+- Below 3300 mV on two valid readings in a row, or after three failed voltage reads: RECOVERY cancels sensor timers and radio activity. Check the battery every 60 seconds; wake briefly every at most 8 seconds for watchdog supervision.
 - Recovery exit: at least 3600 mV on checks spanning 60 seconds. Below this threshold or on a failed reading, restart the stability interval. Sensor setup and join then resume automatically.
 - A boot with insufficient/unknown voltage starts in RECOVERY. A healthy boot does not need the recovery delay.
+- Readings while the SPS30 fan runs (pre-measurement, fan cleaning, plus a margin) are logged but feed neither the policy nor the payload: at 0 °C the fan pulls the cell 150 to 280 mV down, which in December 2026 sent the station into SAVE for one round 13 times in ten days. The payload carries the last idle reading in that window. Gauge charge-rate samples wait three more minutes after the fan stops.
+- The MAX17048 gets the board temperature as RCOMP (0x97 at 20 °C, −0.5/°C above, −5/°C below; Maxim defaults, no cell-specific model) with every battery check.
+- Board temperature (MCU die sensor) is filtered: outside −40..85 °C or a jump of more than 10 °C is dropped and sent as missing; after three dropped readings in a row the next plausible one is the new reference.
 
-The firmware cannot physically disconnect the permanently supplied sensors or protect an unprotected cell below MCU operating voltage. In the supplied schematic, BQ25185 TS/MR uses a fixed 10-kOhm resistor, so it does not measure battery temperature. An appropriate battery NTC and verified hardware undervoltage/restart path remain necessary for outdoor winter operation. The charger CE pulse remains independent every two hours; changing a working charging circuit without measured status/temperature feedback would be unjustified. The physical regulator workaround was not identified as the reported outage cause.
+The firmware cannot physically disconnect the permanently supplied sensors or protect an unprotected cell below MCU operating voltage. In the supplied schematic, BQ25185 TS/MR uses a fixed 10-kOhm resistor, so it does not measure battery temperature. An appropriate battery NTC and verified hardware undervoltage/restart path remain necessary for outdoor winter operation. The charger CE pulse remains independent every two hours. As a stopgap for the missing NTC the firmware holds CE high (charging off) while the filtered board temperature is below 0 °C and releases it from 3 °C; it only acts on a trusted temperature, so a board without one charges as before. The board temperature is the enclosure, not the cell: a real NTC on the cell is still required. The physical regulator workaround was not identified as the reported outage cause.
 
 ## Persistence and flashing
 

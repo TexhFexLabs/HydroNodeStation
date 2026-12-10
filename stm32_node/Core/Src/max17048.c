@@ -191,6 +191,26 @@ int32_t MAX17048_ReadGauge(MAX17048_Gauge_t *gauge)
     return MAX17048_OK;
 }
 
+int32_t MAX17048_SetRcomp(uint8_t rcomp)
+{
+    uint16_t config;
+
+    if (s_initialised == 0U)
+    {
+        return MAX17048_ERR_INIT;
+    }
+    if (max17048_read_reg(MAX17048_REG_CONFIG, &config) != HAL_OK)
+    {
+        return MAX17048_ERR_I2C;
+    }
+    uint16_t wanted = (uint16_t)(((uint16_t)rcomp << 8U) | (config & 0x00FFU));
+    if (wanted != config && max17048_write_reg(MAX17048_REG_CONFIG, wanted) != HAL_OK)
+    {
+        return MAX17048_ERR_I2C;
+    }
+    return MAX17048_OK;
+}
+
 int32_t MAX17048_ReadCrate(int16_t *crate_x100)
 {
     uint16_t crate;

@@ -158,9 +158,12 @@ int32_t EnvSensors_Read(sensor_t *sensor_data, uint8_t sensor_flags)
     I2C2_RecoverBus();
   }
 
-  /* 4. Read LTR390 */
+  /* 4. Read LTR390 (not in MINIMAL: UV stays at its sentinel, no fault) */
   LTR390_Data_t ltr390;
-  if (LTR390_ReadUV(&ltr390) == LTR390_OK)
+  if (sensor_flags & SENSOR_FLAG_NO_UV)
+  {
+  }
+  else if (LTR390_ReadUV(&ltr390) == LTR390_OK)
   {
     sensor_data->valid |= SENSOR_VALID_UV;
     sensor_data->uvi_x100 = ltr390.uvi_x100;
