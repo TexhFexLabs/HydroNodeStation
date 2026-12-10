@@ -74,6 +74,8 @@ typedef struct world {
 
     /* parts powered across MCU resets */
     bool sps_measuring, sps_cleaning, sps_asleep, ina_shutdown;
+    bool rail5v_off;             /* EN5V low: SPS30 unpowered (RECOVERY, Standby) */
+    uint32_t rail5v_cuts;
     uint64_t sps_since_ms;
     int scd_phase; uint64_t scd_shot_ms;
     uint64_t radio_until_ms, scd_busy_until_ms;

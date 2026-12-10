@@ -16,6 +16,7 @@
 #include "ltr390.h"
 #include "scd41.h"
 #include "sps30.h"
+#include "power_rail.h"
 #include "led.h"
 #include "nvm_store.h"
 #include "power_policy.h"
@@ -616,11 +617,33 @@ int32_t SCD41_ReadCo2SingleShot(uint16_t *co2, int16_t *t, uint16_t *rh)
 }
 int32_t SCD41_ReadRhtSingleShot(int16_t *t, uint16_t *rh) { (void)t; (void)rh; return -1; }
 
-/* SPS30: Sleep only from Idle, Start only when awake, data while measuring. */
+/* +5 V rail (TPS63900, EN5V with 1 MOhm pull-down): it feeds only the SPS30.
+ * Powering it up leaves the SPS30 in Idle; cutting it stops the fan. */
+void PowerRail_Init(void) { PowerRail_5V_Activate(); }
+void PowerRail_3V3Sw_Activate(void) { }
+void PowerRail_3V3Sw_Deactivate(void) { }
+void PowerRail_5V_Activate(void)
+{
+    if (!W->rail5v_off) return;
+    W->rail5v_off = false;
+    W->sps_measuring = false; W->sps_cleaning = false; W->sps_asleep = false;
+}
+void PowerRail_5V_Deactivate(void)
+{
+    if (!W->rail5v_off) W->rail5v_cuts++;
+    W->rail5v_off = true;
+    W->sps_measuring = false; W->sps_cleaning = false; W->sps_asleep = false;
+}
+bool PowerRail_IsOn(power_rail_t rail) { return rail == POWER_RAIL_5V && !W->rail5v_off; }
+
+/* SPS30: Sleep only from Idle, Start only when awake, data while measuring.
+ * Unpowered or asleep it does not answer: in Sleep-Mode the I2C interface is
+ * off (datasheet 6.3.6), only the wake-up sequence brings it back. */
+static bool sps_silent(void) { return W->rail5v_off || W->sps_asleep || fails(C_SPS30); }
 int32_t SPS30_Init(void)
 {
     busy(30);
-    if (fails(C_SPS30)) return SPS30_STATUS_ERROR;
+    if (W->rail5v_off || fails(C_SPS30)) return SPS30_STATUS_ERROR;
     W->sps_measuring = false; W->sps_cleaning = false; W->sps_asleep = true;
     return SPS30_STATUS_OK;
 }
@@ -629,21 +652,21 @@ int32_t SPS30_ReleaseBus(void) { return SPS30_STATUS_OK; }
 int32_t SPS30_WakeUp(void)
 {
     busy(SPS30_WAKEUP_DELAY_MS);
-    if (fails(C_SPS30)) return SPS30_STATUS_ERROR;
+    if (W->rail5v_off || fails(C_SPS30)) return SPS30_STATUS_ERROR;
     W->sps_asleep = false;
     return SPS30_STATUS_OK;
 }
 int32_t SPS30_StartMeasurement(void)
 {
     busy(SPS30_START_MEASUREMENT_DELAY_MS);
-    if (fails(C_SPS30) || W->sps_asleep) return SPS30_STATUS_ERROR;
+    if (sps_silent()) return SPS30_STATUS_ERROR;
     if (!W->sps_measuring) { W->sps_measuring = true; W->sps_since_ms = W->t_ms; W->sps_starts++; }
     return SPS30_STATUS_OK;
 }
 int32_t SPS30_ReadMeasurement(SPS30_Data_t *d)
 {
     busy(5);
-    if (fails(C_SPS30)) return SPS30_STATUS_ERROR;
+    if (sps_silent()) return SPS30_STATUS_ERROR;
     memset(d, 0, sizeof *d);
     if (!W->sps_measuring) { W->sps_idle_reads++; return SPS30_STATUS_OK; }  /* CRC-valid zeroes */
     if (W->t_ms - W->sps_since_ms < 10000U) W->sps_short_reads++;
@@ -655,7 +678,7 @@ int32_t SPS30_ReadMeasurement(SPS30_Data_t *d)
 int32_t SPS30_StopMeasurement(void)
 {
     busy(1);
-    if (fails(C_SPS30)) return SPS30_STATUS_ERROR;
+    if (sps_silent()) return SPS30_STATUS_ERROR;
     W->sps_measuring = false; W->sps_cleaning = false;
     return SPS30_STATUS_OK;
 }
@@ -663,14 +686,14 @@ int32_t SPS30_SetFanAutoCleaningInterval(uint32_t s) { (void)s; return SPS30_STA
 int32_t SPS30_StartFanCleaning(void)
 {
     busy(1);
-    if (fails(C_SPS30) || !W->sps_measuring) return SPS30_STATUS_ERROR;
+    if (sps_silent() || !W->sps_measuring) return SPS30_STATUS_ERROR;
     W->sps_cleaning = true;
     return SPS30_STATUS_OK;
 }
 int32_t SPS30_Sleep(void)
 {
     busy(1);
-    if (fails(C_SPS30)) return SPS30_STATUS_ERROR;
+    if (sps_silent()) return SPS30_STATUS_ERROR;
     if (W->sps_measuring) { W->sps_sleep_while_meas++; return SPS30_STATUS_ERROR; }
     W->sps_asleep = true;
     return SPS30_STATUS_OK;

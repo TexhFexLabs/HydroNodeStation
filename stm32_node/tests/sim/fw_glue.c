@@ -9,6 +9,7 @@
 #include "lora_app.c"
 #include "app_lorawan.h"
 #include "sim_world.h"
+#include "power_rail.h"
 
 void sim_after_iteration(void);
 void sim_fw_ready(void);
@@ -40,7 +41,8 @@ void sim_firmware_main(bool install)
 {
     Runtime_EarlyInit();
     Standby_CheckWake();
-    /* PowerRail_Init(), MX_GPIO_Init(): no state the simulation needs. */
+    /* main.c: the reset floated EN5V, PowerRail_Init() drives it high again. */
+    PowerRail_Init();
     MX_I2C2_Init();
     MX_LoRaWAN_Init();
     PulseCounter_Init();

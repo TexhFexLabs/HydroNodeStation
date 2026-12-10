@@ -464,7 +464,12 @@ static void analyse(double years)
     for (uint32_t i = 0; i < W->reset_n && i < SIM_RESET_N; ++i)
         if (scen_modem_mode(W->reset_ms[i]) != 4) resets[dayi(W->reset_ms[i])]++;
     for (uint32_t d = 0; d < SIM_MAX_DAYS; ++d) if (resets[d] > 4) fail("%u restarts on day %u", resets[d], d);
-    if (S == S_DARK || S == S_COLD)
+    /* Only when the weather of this seed took the cell down that far: a
+     * sunny draw (seed 11 "cold" never goes below 3625 mV) has nothing to show. */
+    if ((S == S_DARK || S == S_COLD) && W->v_idle_min >= POWER_DEFAULT_STANDBY_MV)
+        sim_note("Standby not checked: idle battery never below %u mV (lowest %.0f mV)",
+             POWER_DEFAULT_STANDBY_MV, W->v_idle_min);
+    else if (S == S_DARK || S == S_COLD)
     {
         if (!W->standby_entries) fail("never reached Standby");
         if (find_entry(FAULT_CODE(FAULT_CAT_SYSTEM, FAULT_SYS_BOOT), 0, W->end_ms, NULL) < 0) fail("no boot entry");
