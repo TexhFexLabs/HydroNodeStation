@@ -63,6 +63,20 @@ bool Nvm_Read(uint32_t offset, void *data, uint32_t size)
     last_error = NVM_ERR_NONE;
     return true;
 }
+/* Reads the page back in small pieces: a whole record_t here doubled the
+ * stack frame of Nvm_Write, which runs deep inside LBM callbacks. */
+static bool matches(uint32_t slot, const record_t *r, uint32_t size)
+{
+    uint8_t buf[64];
+    const uint8_t *src = (const uint8_t *)r;
+    for (uint32_t o=0; o<size; o+=sizeof buf)
+    {
+        uint32_t n = size-o < sizeof buf ? size-o : (uint32_t)sizeof buf;
+        if (!NvmPort_Read(slot,o,buf,n) || memcmp(buf,src+o,n)) return false;
+    }
+    return true;
+}
+
 bool Nvm_Write(uint32_t offset, const void *data, uint32_t size)
 {
     if (!initialized || !data || offset > NVM_PAYLOAD_BYTES || size > NVM_PAYLOAD_BYTES-offset)
@@ -77,14 +91,13 @@ bool Nvm_Write(uint32_t offset, const void *data, uint32_t size)
     uint32_t slot=active==0 ? 1U : 0U;
     if (!NvmPort_Erase(slot)) return fail(NVM_ERR_ERASE);
     if (!NvmPort_Program(slot,0,&next,offsetof(record_t,commit))) return fail(NVM_ERR_PROGRAM);
-    record_t check;
-    if (!NvmPort_Read(slot,0,&check,sizeof check) || memcmp(&check,&next,offsetof(record_t,commit)))
-        return fail(NVM_ERR_VERIFY);
+    if (!matches(slot,&next,offsetof(record_t,commit))) return fail(NVM_ERR_VERIFY);
     next.commit=NVM_COMMIT;
     /* Commit marker is the last programmed doubleword; old page stays intact. */
     if (!NvmPort_Program(slot,offsetof(record_t,commit),&next.commit,sizeof next.commit))
         return fail(NVM_ERR_COMMIT);
-    if (!NvmPort_Read(slot,0,&check,sizeof check) || !valid(&check)) return fail(NVM_ERR_CONFIRM);
+    /* next is valid by construction: the page must now read back as next. */
+    if (!matches(slot,&next,sizeof next)) return fail(NVM_ERR_CONFIRM);
     current=next; active=(int)slot;
     /* A marker prevents fallback to pre-migration nonces if both new pages fail.
      * The snapshot above is already committed and verified, so the data is safe
