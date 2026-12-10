@@ -219,7 +219,9 @@ static void setup(uint64_t seed, double years)
          * 4100 mV. With a covered panel the cell never reaches resume; the
          * station must fall back to the factory thresholds on its own. */
         add_dl(7, "140D00B410040FA00F6E10040000", 0);
-        add_dl(8, "140E00B40DAC0CE40C800E100000", -1);   /* the backend tries to undo it */
+        /* The backend tries to undo it late, so the station has to get out
+         * on its own first (an earlier undo reaches a station still in SAVE). */
+        add_dl(20, "140E00B40DAC0CE40C800E100000", -1);
     }
     if (S == S_DOWNLINKS)
     {
@@ -309,9 +311,13 @@ void sim_network_uplink(uint8_t port, const uint8_t *b, uint8_t len, uint64_t t)
     bool uv_ok = scen_component(C_LTR390, t).mode == CS_OK;
     if (uv_ok && be16(b + 8) == 0xFFFFU && mode != POWER_MINIMAL && !sim_fw_installing())
     { W->missing_values++; sim_problem("UV missing on port %u in mode %d with a working LTR390", port, mode); }
-    if (port >= 3 && scen_component(C_SCD41, t0).mode == CS_OK && be16(b + 10) == 0xFFFFU)
+    /* Like the SHT45: the part must have worked over the whole round, a part
+     * that fails between pre-measurement and read is rightly missing. */
+    if (port >= 3 && scen_component(C_SCD41, t0).mode == CS_OK && scen_component(C_SCD41, t).mode == CS_OK &&
+        be16(b + 10) == 0xFFFFU)
     { W->missing_values++; sim_problem("CO2 missing on port %u with a working SCD41", port); }
-    if (port == 4 && scen_component(C_SPS30, t0).mode == CS_OK && be16(b + 14) == 0xFFFFU)
+    if (port == 4 && scen_component(C_SPS30, t0).mode == CS_OK && scen_component(C_SPS30, t).mode == CS_OK &&
+        be16(b + 14) == 0xFFFFU)
     { W->missing_values++; sim_problem("PM missing on port 4 with a working SPS30"); }
     if (be16(b + 6) == 0xFFFFU && scen_component(C_GAUGE, t).mode == CS_OK) W->battery_missing++;
     const uint8_t *blk = b + len - 20;
