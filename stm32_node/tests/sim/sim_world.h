@@ -92,6 +92,7 @@ typedef struct world {
     uint32_t ul_lost, ul_replaced, ul_request_unjoined, events_missed, tx_not_sent_injected;
     uint32_t join_requests, joins_ok, join_fails, fcnt_max;
     uint32_t devnonce_max, devnonce_reuse; bool devnonce_seen;
+    uint16_t joins_per_day[SIM_MAX_DAYS];
     uint64_t airtime_ms; uint32_t airtime_per_day[SIM_MAX_DAYS];
     uint32_t reg_ul_mode[4];
     uint16_t ul_per_day[SIM_MAX_DAYS];

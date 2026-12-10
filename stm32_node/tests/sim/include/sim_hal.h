@@ -38,6 +38,7 @@ extern RTC_HandleTypeDef hrtc;
 #define RTC_BKP_DR6 6U
 #define RTC_BKP_DR7 7U
 #define RTC_BKP_DR8 8U
+#define RTC_BKP_DR9 9U
 uint32_t HAL_RTCEx_BKUPRead(RTC_HandleTypeDef *h, uint32_t reg);
 void HAL_RTCEx_BKUPWrite(RTC_HandleTypeDef *h, uint32_t reg, uint32_t value);
 

@@ -28,7 +28,12 @@ void sim_advance_ms(uint64_t ms);
 #define ALARM_NONE 0x7FFFFFFFU
 #define NO_TIME_MS UINT64_MAX
 
-typedef struct { uint8_t version, region, cert, port_off; uint16_t devnonce; uint8_t join_nonce[6]; uint32_t crc; } lw_ctx_t;
+/* lr1_mac_nvm_context_t of lr1mac_defs.h, byte for byte (40 bytes): the
+ * application parses it to reserve DevNonces, so the layout must be real. */
+typedef struct { uint8_t version; uint16_t devnonce; uint8_t join_nonce[6]; uint8_t cert, region, port_off;
+                 uint8_t rfu[16]; uint8_t padding[4]; uint32_t crc; } lw_ctx_t;
+_Static_assert(sizeof(lw_ctx_t) == 40U && offsetof(lw_ctx_t, devnonce) == 2U && offsetof(lw_ctx_t, crc) == 36U,
+               "LBM context layout");
 typedef struct { uint32_t reset_counter, crc; } md_ctx_t;
 enum { TX_IDLE, TX_JOIN, TX_USER, TX_MAC };
 
@@ -53,6 +58,14 @@ static int evn;
 static uint32_t busy_toggle;
 
 static uint32_t now_s(void) { return SysTimeGetMcuTime().Seconds; }
+
+/* lr1mac_utilities_crc */
+static uint32_t lw_crc(const void *p, size_t n)
+{
+    const uint8_t *b = p; uint32_t c = 0xFFFFFFFAU;
+    for (size_t i = 0; i < n; ++i) { c ^= b[i]; for (int k = 0; k < 8; ++k) c = (c >> 1) ^ (0xEDB88320U & (0U - (c & 1U))); }
+    return ~c + 3U;
+}
 
 static uint32_t crc32(const void *p, size_t n)
 {
@@ -95,12 +108,13 @@ static void save_lw_ctx(void)
 {
     lw_ctx_t c; memset(&c, 0, sizeof c);
     cb->RestoreContext(CONTEXT_LORAWAN_STACK, 0, (uint8_t *)&c, sizeof c);
-    if (c.devnonce != devnonce || c.region != 1U || c.version != 1U)
+    /* lr1mac_core_context_save: rewritten when DevNonce, JoinNonce or region differ */
+    uint8_t jn[6]; memset(jn, 0xFF, sizeof jn);
+    if (c.devnonce != devnonce || c.region != 1U || memcmp(c.join_nonce, jn, sizeof jn) != 0)
     {
-        memset(&c, 0, sizeof c);
         c.version = 1U; c.region = 1U; c.devnonce = devnonce;
-        memset(c.join_nonce, 0xFF, sizeof c.join_nonce);
-        c.crc = crc32(&c, offsetof(lw_ctx_t, crc));
+        memcpy(c.join_nonce, jn, sizeof jn);
+        c.crc = lw_crc(&c, offsetof(lw_ctx_t, crc));
         cb->StoreContext(CONTEXT_LORAWAN_STACK, 0, (const uint8_t *)&c, sizeof c);
         W->ctx_stores++;
     }
@@ -109,7 +123,7 @@ static bool load_lw_ctx(void)
 {
     lw_ctx_t c; memset(&c, 0, sizeof c);
     cb->RestoreContext(CONTEXT_LORAWAN_STACK, 0, (uint8_t *)&c, sizeof c);
-    if (crc32(&c, offsetof(lw_ctx_t, crc)) != c.crc) return false;
+    if (lw_crc(&c, offsetof(lw_ctx_t, crc)) != c.crc) return false;
     devnonce = c.devnonce;
     return true;
 }
@@ -145,7 +159,7 @@ void smtc_modem_init(Callbacks_t *handler)
         /* lr1mac_core_init: factory reset context, then save with the region. */
         lw_ctx_t c; memset(&c, 0, sizeof c);
         c.version = 1U; memset(c.join_nonce, 0xFF, sizeof c.join_nonce);
-        c.crc = crc32(&c, offsetof(lw_ctx_t, crc));
+        c.crc = lw_crc(&c, offsetof(lw_ctx_t, crc));
         cb->StoreContext(CONTEXT_LORAWAN_STACK, 0, (const uint8_t *)&c, sizeof c);
         W->ctx_stores++;
         devnonce = 0;
@@ -163,6 +177,15 @@ smtc_modem_return_code_t smtc_modem_set_joineui(uint8_t s, const uint8_t e[SMTC_
 smtc_modem_return_code_t smtc_modem_set_appkey(uint8_t s, const uint8_t k[SMTC_MODEM_KEY_LENGTH]) { (void)s; (void)k; return SMTC_MODEM_RC_OK; }
 smtc_modem_return_code_t smtc_modem_set_nwkkey(uint8_t s, const uint8_t k[SMTC_MODEM_KEY_LENGTH]) { (void)s; (void)k; return SMTC_MODEM_RC_OK; }
 smtc_modem_return_code_t smtc_modem_set_region(uint8_t s, smtc_modem_region_t r) { (void)s; (void)r; save_lw_ctx(); return SMTC_MODEM_RC_OK; }
+uint16_t lorawan_api_devnonce_get(uint8_t s) { (void)s; return devnonce; }
+
+/* Negative: time until the band is free again (modem_duty_cycle_get_status). */
+smtc_modem_return_code_t smtc_modem_get_duty_cycle_status(uint8_t s, int32_t *ms)
+{
+    (void)s;
+    *ms = band_free_ms > W->t_ms ? -(int32_t)(band_free_ms - W->t_ms) : 0;
+    return SMTC_MODEM_RC_OK;
+}
 uint8_t smtc_modem_is_certification_port_disabled(uint8_t s) { (void)s; return 0U; }
 smtc_modem_return_code_t smtc_modem_set_join_duty_cycle_backoff_bypass(uint8_t s, bool e) { (void)s; (void)e; return SMTC_MODEM_RC_OK; }
 smtc_modem_return_code_t smtc_modem_adr_set_profile(uint8_t s, smtc_modem_adr_profile_t p, const uint8_t d[SMTC_MODEM_CUSTOM_ADR_DATA_LENGTH]) { (void)s; (void)p; (void)d; return SMTC_MODEM_RC_OK; }
@@ -371,6 +394,7 @@ static void step(void)
         W->devnonce_seen = true;
         if (devnonce > W->devnonce_max) W->devnonce_max = devnonce;
         W->join_requests++;
+        { uint32_t day = (uint32_t)(t / 86400000U); if (day < SIM_MAX_DAYS) W->joins_per_day[day]++; }
         join_task = false;
         start_tx(TX_JOIN, dr, 23U);
         retry_cpt++;

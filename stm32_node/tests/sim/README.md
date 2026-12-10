@@ -44,7 +44,7 @@ battery, sensors and network live in shared memory.
 | Weather | Seasonal and daily temperature with a random anomaly, enclosure warmer in sun. |
 | Sensors | Driver-level stand-ins with injected failures (gone / flaky per scenario). SPS30: Start refused while asleep, Sleep refused while measuring, Read on an idle sensor returns CRC-valid zeroes (as the firmware's own comment states). SCD41: two single shots, a read needs the second one done. |
 | Flash | Two snapshot pages + legacy pages, erase to 0xFF, a doubleword can only be programmed when erased, erase counts per page and day, injected program failures and power cuts inside an erase/program (page then reads with ECC errors). `nvm_port.c` itself cannot run on a host (absolute addresses); `sim_hw.c` repeats its logic. |
-| Modem (LBM) | One pending user uplink (a new request replaces it), EU868 1 % duty cycle per band, airtime from SF/payload, RX windows, DOWNDATA before TXDONE, user alarm on MCU seconds, LinkCheckReq as own MAC uplink, join with the LBM DevNonce (16 bit, 0xFFFF → 1), DevNonce stored after every JoinRequest, modem context after every attempt, join duty cycle 1/100, 1/1000, 1/10000 restarting with every leave, next join + 0..5 s. |
+| Modem (LBM) | One pending user uplink (a new request replaces it), EU868 1 % duty cycle per band, airtime from SF/payload, RX windows, DOWNDATA before TXDONE, user alarm on MCU seconds, LinkCheckReq as own MAC uplink, join with the LBM DevNonce (16 bit, 0xFFFF → 1), DevNonce stored after every JoinRequest in the real `lr1_mac_nvm_context_t` layout and CRC (the application reads it), `lorawan_api_devnonce_get`, `smtc_modem_get_duty_cycle_status` (negative = wait for the band), modem context after every attempt, join duty cycle 1/100, 1/1000, 1/10000 restarting with every leave, next join + 0..5 s. |
 | Network | Gateway up/down, server lost the session, BUSY/NO_TIME, TXDONE not sent, rejected requests, data rate per period, scheduled downlinks on fPort 2. Decodes every received frame: values, counters, fault entries, settings report. |
 
 ## Checks
@@ -55,10 +55,15 @@ uplink gaps beyond interval + duty cycle, mode flapping (> 6 changes a day),
 down-steps with idle voltage and charge well above the threshold, fault states
 opened twice / resolved without open (boot and status report taken into
 account), command acknowledgements and their result codes, settings report,
-DevNonce reuse, flash erases per page and year against 10k cycles, missing
+DevNonce reuse, join requests per day (> 48) and DevNonce lifetime
+without a gateway (< 10 years), pending uplinks replaced in the modem,
+flash erases per page and year (> 1000 is a finding), missing
 values with a working part, SPS30 read while idle, contact counter totals,
 rejoin entry 0x0430 after a 5-day outage, Standby reached and reason 8
-reported, 0x0544 without the option byte.
+reported, 0x0544 without the option byte, RECOVERY entered while only the
+gauge failed, days without uplink while only the gauge was gone and the
+gauge failure reported, the lockout fallback 0x0547 after at most 4 silent
+days.
 
 ## Not covered
 

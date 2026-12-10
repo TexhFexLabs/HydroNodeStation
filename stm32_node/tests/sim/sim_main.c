@@ -68,6 +68,7 @@ static void make_weather(void)
 double scen_clearness(uint64_t t)
 {
     if ((S == S_DARK || S == S_DARK_NOOPT) && between(t, 20, 75)) return 0.01;   /* snow on the panel */
+    if (S == S_LOCKOUT && between(t, 7, 40)) return 0.01;   /* covered panel: only resume could free the station */
     double c = day_clear[dayi(t)];
     uint32_t h = (uint32_t)(t / HOUR);
     double wobble = 0.75 + 0.25 * (double)((h * 2654435761U) >> 28) / 15.0;
@@ -211,10 +212,14 @@ static void setup(uint64_t seed, double years)
     }
     if (S == S_LOCKOUT)
     {
-        /* Valid by the shared rules: save 4200, recovery 4100, standby 4050,
-         * resume 4200 mV. A LiPo charged to 4.2 V rests below that. */
-        add_dl(5, "140C00B4106810040FD210680000", 0);
-        add_dl(6, "140D00B40DAC0CE40C800E100000", -1);   /* the backend tries to undo it */
+        /* Save 4200, recovery 4100, standby 4050, resume 4200 mV: above the
+         * LiPo range of the backend (4100 per cell), refused. */
+        add_dl(5, "140C00B4106810040FD210680000", 1);
+        /* Valid but a trap: save 4100, recovery 4000, standby 3950, resume
+         * 4100 mV. With a covered panel the cell never reaches resume; the
+         * station must fall back to the factory thresholds on its own. */
+        add_dl(7, "140D00B410040FA00F6E10040000", 0);
+        add_dl(8, "140E00B40DAC0CE40C800E100000", -1);   /* the backend tries to undo it */
     }
     if (S == S_DOWNLINKS)
     {
@@ -387,7 +392,8 @@ static void analyse(double years)
     {
         mlog_t *m = &W->mlog[i];
         /* Steps after unreadable gauge values are the documented 3-invalid rule, counted apart. */
-        if (scen_component(C_GAUGE, m->t_ms).mode != CS_OK) { W->invalid_steps++; continue; }
+        /* Unknown voltage may lower the plan, never leave the network. */
+        if (scen_component(C_GAUGE, m->t_ms).mode != CS_OK) { if (m->to == POWER_RECOVERY) W->invalid_steps++; continue; }
         if (S == S_DOWNLINKS || S == S_LOCKOUT) continue;   /* thresholds moved by downlink */
         if (m->to == POWER_SAVE && m->from == POWER_NORMAL && m->idle_mv > POWER_DEFAULT_SAVE_MV + 60 && m->soc_x100 > 3500)
             W->false_steps++;
@@ -396,7 +402,21 @@ static void analyse(double years)
     }
     if (W->false_steps) fail("%u mode steps down with idle voltage and charge well above the threshold", W->false_steps);
     if (W->invalid_steps)
-        sim_problem("%u mode changes while the gauge failed (RECOVERY after 3 unreadable values, then rejoin)", W->invalid_steps);
+        fail("%u steps into RECOVERY while the gauge failed (voltage unknown, not low): radio off, rejoin", W->invalid_steps);
+    /* A dead gauge is no reason to stop sending: days with the gauge gone
+     * all day long and a gateway must still carry regular uplinks, and the
+     * backend must learn about the gauge. */
+    for (uint32_t d = 1; d + 1 < (uint32_t)(W->end_ms / DAY) && d < SIM_MAX_DAYS; ++d)
+    {
+        bool gone = true;
+        for (uint64_t x = d * DAY; x < (d + 1) * DAY; x += HOUR)
+            if (scen_component(C_GAUGE, x).mode != CS_GONE || !scen_gateway_up(x) || scen_modem_mode(x) != 0) gone = false;
+        if (gone && W->ul_per_day[d] == 0) { fail("no regular uplink on day %u while only the gauge was gone", d); break; }
+        if (gone && find_entry(FAULT_CODE(FAULT_CAT_READ_ERROR, FAULT_COMP_MAX17048), d * DAY - DAY, (d + 2) * DAY, NULL) < 0 &&
+            find_entry(FAULT_CODE(FAULT_CAT_NOT_FOUND, FAULT_COMP_MAX17048), d * DAY - DAY, (d + 2) * DAY, NULL) < 0 &&
+            find_entry(FAULT_CODE(FAULT_CAT_SUPPLY, FAULT_SUPPLY_INVALID), d * DAY - DAY, (d + 2) * DAY, NULL) < 0)
+        { fail("gauge gone on day %u but the backend got no 0x0106/0x0206/0x0323", d); break; }
+    }
     /* Contact counters. */
     for (int ch = 0; ch < 2; ++ch)
     {
@@ -410,6 +430,18 @@ static void analyse(double years)
     if (W->sps_sleep_while_meas) sim_note("%u SPS30 Sleep commands while measuring (refused by the sensor)", W->sps_sleep_while_meas);
     if (W->scd_unready_reads) sim_note("%u SCD41 reads without a finished useful shot", W->scd_unready_reads);
     if (W->devnonce_reuse) fail("DevNonce reused %u times", W->devnonce_reuse);
+    /* Join rate: LBM's own duty cycle restarts with every leave; a station
+     * without gateway must not burn DevNonces (16 bit) and flash for it. */
+    for (uint32_t d = 1; d < SIM_MAX_DAYS && d < (uint32_t)(W->end_ms / DAY); ++d)
+        if (W->joins_per_day[d] > 48U) { fail("%u join requests on day %u (more than 48)", W->joins_per_day[d], d); break; }
+    if (S == S_NOGW && W->join_requests)
+    {
+        double per_year = W->join_requests / years;
+        if (per_year * 10.0 > 65535.0) fail("%.0f join requests per year: the 16-bit DevNonce lasts %.1f years", per_year, 65535.0 / per_year);
+    }
+    /* LBM keeps one pending uplink: a replaced one was counted as sent
+     * (block, fault entries, settings report) but never left. */
+    if (W->ul_replaced) fail("%u pending uplinks replaced in the modem before they were sent", W->ul_replaced);
     /* Restart rate: a station that resets more than 4 times a day, outside an
      * injected modem rejection, is in a reset loop. */
     uint32_t resets[SIM_MAX_DAYS] = {0};
@@ -451,6 +483,14 @@ static void analyse(double years)
             if (!scen_gateway_up(x) || scen_modem_mode(x) != 0 || scen_component(C_GAUGE, x).mode != CS_OK) clean = false;
         if (clean && W->ul_per_day[d] == 0 && W->day_soc_min[d] > 0.35)
             if (silent++ == 0) first_silent = d;
+    }
+    if (S == S_LOCKOUT)
+    {
+        /* Thresholds that keep a healthy cell in RECOVERY/Standby: the station
+         * falls back to the factory values after 3 days and says so. */
+        if (find_entry(FAULT_CODE(FAULT_CAT_SYSTEM, 0x47U), 0, W->end_ms, NULL) < 0)
+            fail("no 0x0547 (factory thresholds restored) after the lockout");
+        if (silent <= 4U) silent = 0;
     }
     if (silent)
         fail("%u days without a regular uplink although gateway, gauge and battery (> 35 %%) were fine, first day %u",
