@@ -592,6 +592,9 @@ static uint8_t install_uplinks, install_checks;
 static bool led_start_phase = true;
 /* Power mode the current round's pre-measurements were planned with. */
 static power_mode_t planned_mode;
+/* The SPS30 started measuring for this round. Without it a read returns the
+ * CRC-valid zeroes of an idle sensor, which would go out as clean air. */
+static bool sps_started;
 /* The SPS30 fan pulls a cold cell 150 to 280 mV down. Battery readings
  * until battery_load_until neither feed the power policy nor the payload;
  * gauge charge-rate samples wait GAUGE_SETTLE_S longer (the gauge converts
@@ -1097,7 +1100,9 @@ static void ProcessSensorEvents(void)
   {
     /* Until the uplink stops it, with a margin for a late round. */
     BatteryLoadUntil(SPS30_PRE_MEASUREMENT_TIME_MS / 1000U + SPS30_LOAD_MARGIN_S);
-    result |= EnvSensors_StartPreMeasurement(SENSOR_FLAG_SPS30);
+    int32_t sps = EnvSensors_StartPreMeasurement(SENSOR_FLAG_SPS30);
+    sps_started = sps == 0;
+    result |= sps;
   }
   if (result != 0)
     (void)I2C2_RecoverBus();
@@ -1573,9 +1578,13 @@ static void SendTxData(uint8_t port)
   uint8_t wanted = (uint8_t)(planned & PowerPolicy_Measurements(power_policy.mode, tx_counter));
   uint8_t sensor_flags = 0U;
   if (SCD41_ENABLED && (wanted & POWER_MEASURE_CO2)) { sensor_flags |= SENSOR_FLAG_CO2; }
-  if (wanted & POWER_MEASURE_PM) { sensor_flags |= SENSOR_FLAG_SPS30; }
+  /* PM only when the SPS30 really measured for this round (start skipped by
+   * the battery check or the mode, or refused): else the port is the one
+   * without PM, never zeroes. */
+  if ((wanted & POWER_MEASURE_PM) && sps_started) { sensor_flags |= SENSOR_FLAG_SPS30; }
+  sps_started = false;
   if (!installing && !PowerPolicy_MeasuresUv(power_policy.mode)) { sensor_flags |= SENSOR_FLAG_NO_UV; }
-  if ((planned & POWER_MEASURE_PM) && !(wanted & POWER_MEASURE_PM))
+  if ((planned & POWER_MEASURE_PM) && !(sensor_flags & SENSOR_FLAG_SPS30))
   {
     (void)SPS30_StopMeasurement();
     (void)SPS30_Sleep();
@@ -1727,6 +1736,7 @@ static void ScheduleNextRound(void)
   uint8_t next_counter = (uint8_t)((tx_counter % POWER_ROUNDS) + 1U);
   uint8_t next = installing ? 0U : PowerPolicy_Measurements(power_policy.mode, next_counter);
   planned_mode = power_policy.mode;
+  sps_started = false;
   UTIL_TIMER_Stop(&Scd41Timer);
   UTIL_TIMER_Stop(&Scd41RestartTimer);
   UTIL_TIMER_Stop(&Sps30Timer);

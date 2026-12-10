@@ -157,7 +157,7 @@ All fields are big-endian. Every port has one fixed length. Missing unsigned val
 | 6 | 20 | Settings report (since firmware 2.1, 18 bytes up to 2.2.0), below |
 | 99 | 4 to 32 | Faults, events, command acknowledgements |
 
-All regular ports (2, 3, and 4) carry the 20-byte solar/battery block. Port 4 carries SPS30 PM1/2.5/4/10 and NC0.5..NC10 without typical size (50 bytes <= 51 bytes DR0-DR2 in EU868).
+All regular ports (2, 3, and 4) carry the 20-byte solar/battery block. Port 4 carries SPS30 PM1/2.5/4/10 and NC0.5..NC10 without typical size (50 bytes <= 51 bytes DR0-DR2 in EU868). A round sends port 4 only when the SPS30 started measuring for it (firmware 2.2.2); when the start was skipped (battery check, mode) or refused, the round goes out on port 3 or 2 like one without PM. Up to 2.2.1 such a round read the idle sensor and sent its CRC-valid zeroes as clean air.
 
 **Base.** Temperature i16 0.01 °C, relative humidity u16 0.01 %, pressure u16 0.1 hPa, battery u16 mV, UV index u16 0.01. CO2 u16 ppm. Port 4 continues with PM1/2.5/4/10 u16 0.1 µg/m³ and NC0.5/1/2.5/4/10 u16 0.1 #/cm³ (9 fields, 18 bytes). Port 4 keeps its CO2 slot as missing when CO2 is disabled.
 
