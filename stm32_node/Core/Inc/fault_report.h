@@ -60,8 +60,11 @@ void Fault_ComponentResult(uint8_t comp, bool ok, uint32_t i2c_error);
 /* Up to 8 entries for one fPort 99 frame (an overflow marker 0x054F comes
  * first when entries were dropped). Returns the byte length, 0 if empty. */
 uint8_t Fault_BuildFrame(uint8_t *buf);
-/* The modem accepted the frame last built: drop its entries. */
+/* The frame last built left (TXDONE sent): drop its entries. */
 void Fault_FrameAccepted(void);
+/* The frame last built did not leave (rejected, TXDONE not sent, dropped by
+ * a leave): its entries stay and go with the next frame. */
+void Fault_FrameNotSent(void);
 uint8_t Fault_Pending(void);
 
 /* 0x0540 detail low byte from RCC->CSR. */

@@ -249,6 +249,12 @@ void Fault_FrameAccepted(void)
     last_frame = now;
 }
 
+void Fault_FrameNotSent(void)
+{
+    frame_entries = 0U;
+    frame_has_marker = false;
+}
+
 uint8_t Fault_Pending(void)
 {
     return (uint8_t)(count + (dropped != 0U ? 1U : 0U));

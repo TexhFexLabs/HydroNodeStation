@@ -72,6 +72,19 @@ int main(void)
         Solar_Add(&acc, &(solar_sample_t){ .crate_valid = true, .crate_x100 = -32767 });
     Solar_Block(&acc, &b);
     assert(b.crate_x100 == -32767);
+    /* A block waits in the modem while samples keep coming: only what it
+     * carried leaves the accumulator. */
+    Solar_Reset(&acc);
+    for (int i = 0; i < 10; i++) Solar_Add(&acc, &(solar_sample_t){ true, 5000U, 2000U, true, 5100U, true, 100 });
+    solar_acc_t sent = acc;
+    for (int i = 0; i < 3; i++) Solar_Add(&acc, &(solar_sample_t){ true, 4000U, 100U, false, 0U, true, -50 });
+    Solar_Subtract(&acc, &sent);
+    assert(acc.ina_n == 3U && acc.adc_n == 0U && acc.crate_n == 3U && acc.sun_n == 0U);
+    Solar_Block(&acc, &b);
+    assert(b.v_mv == 4000U && b.i_01ma == 100U && b.adc_mv == 0xFFFF && b.crate_x100 == -50);
+    Solar_Subtract(&acc, &acc);
+    Solar_Block(&acc, &b);
+    assert(b.v_mv == 0xFFFF && b.crate_x100 == SOLAR_CRATE_MISSING);
     puts("Solar: means, V x I power, energy in 0.1 mWh, sun ratio, sentinels, saturation and mean charge rate passed");
     return 0;
 }

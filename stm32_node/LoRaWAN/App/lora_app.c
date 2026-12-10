@@ -265,6 +265,8 @@ static void BatteryLoadUntil(uint32_t seconds_from_now);
 static bool BatteryLoaded(void);
 static void ReportNvm(void);
 static bool SendFaultFrame(void);
+static void DropWaitingUplink(void);
+static bool ExtraFits(void);
 static void processRxData(const uint8_t *payload, uint8_t size, const smtc_modem_dl_metadata_t *metadata);
 
 #if defined (LOW_POWER_DISABLE) && (LOW_POWER_DISABLE == 0)
@@ -574,6 +576,21 @@ static bool nonce_write_failed, nonce_exhausted;
 static uint16_t nonce_retry_s = 60U;   /* doubles per failed write, up to 1 h: each try erases a page */
 static uint32_t tx_queued_at;
 static bool tx_pending;
+/* LBM holds one user uplink and replaces a waiting one on the next request,
+ * still answering OK (SF12: a 50-byte frame blocks the band for about 250 s,
+ * longer than the 180-s round). So nothing is booked at the request: the
+ * block (counters, solar), fault entries and the settings report count as
+ * sent at TXDONE, and no request is made while one waits (2.2.2). */
+typedef enum { UPLINK_NONE, UPLINK_REGULAR, UPLINK_FAULTS, UPLINK_SETTINGS } uplink_kind_t;
+static uplink_kind_t uplink_waiting;
+static payload_block_t block_waiting;
+static solar_acc_t solar_waiting;
+/* An extra frame (fPort 99, fPort 6) is only requested when the band is free
+ * again well before the next round; after EXTRA_DEFER_MAX deferrals it goes
+ * anyway and the round after it may be skipped. */
+#define EXTRA_MARGIN_S   30U
+#define EXTRA_DEFER_MAX  3U
+static uint8_t extra_deferred;
 static uint8_t failed_uplinks;
 static bool shutdown_pending;
 static uint32_t next_measurement_at;
@@ -888,12 +905,19 @@ static void ReportNvm(void)
 static bool SendFaultFrame(void)
 {
   uint8_t frame[FAULT_FRAME_MAX_LEN];
+  if (tx_pending) return false;
   uint8_t n = Fault_BuildFrame(frame);
   if (n == 0U) return false;
-  /* Unconfirmed; rejected (duty cycle) means the entries wait a round. */
+  /* Unconfirmed; rejected (duty cycle) means the entries wait a round. The
+   * entries leave the queue at TXDONE, not here. */
   if (smtc_modem_request_uplink(STACK_ID, TX_PORT_FAULTS, false, frame, n) != SMTC_MODEM_RC_OK)
+  {
+    Fault_FrameNotSent();
     return false;
-  Fault_FrameAccepted();
+  }
+  tx_pending = true;
+  tx_queued_at = SysTimeGetMcuTime().Seconds;
+  uplink_waiting = UPLINK_FAULTS;
   return true;
 }
 
@@ -902,7 +926,7 @@ static bool SendFaultFrame(void)
  * modem took it. */
 static bool SendSettingsReport(void)
 {
-  if (power_policy.mode == POWER_RECOVERY) return false;
+  if (power_policy.mode == POWER_RECOVERY || tx_pending) return false;
   settings_report_info_t info = {
     .fw_major = APP_VERSION_MAIN,
     .fw_minor = APP_VERSION_SUB1,
@@ -916,8 +940,36 @@ static bool SendSettingsReport(void)
   DeviceSettings_BuildReport(&settings, &info, report);
   if (smtc_modem_request_uplink(STACK_ID, SETTINGS_REPORT_PORT, false, report, sizeof report) != SMTC_MODEM_RC_OK)
     return false;
-  settings_report_due = false;
-  settings_reported_at = SysTimeGetMcuTime().Seconds;
+  /* Due until TXDONE says it left. */
+  tx_pending = true;
+  tx_queued_at = SysTimeGetMcuTime().Seconds;
+  uplink_waiting = UPLINK_SETTINGS;
+  return true;
+}
+
+/* A leave drops what the modem held: nothing of it was sent. */
+static void DropWaitingUplink(void)
+{
+  if (uplink_waiting == UPLINK_FAULTS) Fault_FrameNotSent();
+  uplink_waiting = UPLINK_NONE;
+  tx_pending = false;
+}
+
+/* Room for an extra frame before the next round: the band must be free again
+ * twice over (the extra is at most as long as the frame that just left). */
+static bool ExtraFits(void)
+{
+  int32_t dc_ms = 0;
+  if (smtc_modem_get_duty_cycle_status(STACK_ID, &dc_ms) != SMTC_MODEM_RC_OK) dc_ms = 0;
+  uint32_t wait_s = dc_ms < 0 ? (uint32_t)(-(dc_ms + 1)) / 1000U + 1U : 0U;
+  int32_t left = (int32_t)(next_measurement_at - SysTimeGetMcuTime().Seconds);
+  if (left > 0 && 2U * wait_s + EXTRA_MARGIN_S < (uint32_t)left)
+  {
+    extra_deferred = 0U;
+    return true;
+  }
+  if (extra_deferred < EXTRA_DEFER_MAX) { extra_deferred++; return false; }
+  extra_deferred = 0U;
   return true;
 }
 
@@ -947,7 +999,7 @@ static void ServicePower(void)
         (void)smtc_modem_leave_network(STACK_ID);
         (void)smtc_modem_alarm_clear_timer();
       }
-      tx_pending = false;
+      DropWaitingUplink();
       join_attempt_active = false;
       next_join_at = SysTimeGetMcuTime().Seconds;
       tx_counter = 0U;
@@ -982,7 +1034,7 @@ static void ServiceJoin(void)
     StopSensorTimers();
     (void)smtc_modem_alarm_clear_timer();
     (void)smtc_modem_leave_network(STACK_ID);
-    tx_pending = false;
+    DropWaitingUplink();
     join_attempt_active = false;
     join_pause_idx = 0U;
     next_join_at = now;
@@ -1296,26 +1348,46 @@ static void EventCallback(void)
         break;
 
       case SMTC_MODEM_EVENT_TXDONE:
+      {
+        bool sent = current_event.event_data.txdone.status != SMTC_MODEM_EVENT_TXDONE_NOT_SENT;
+        uplink_kind_t done = uplink_waiting;
+        uplink_waiting = UPLINK_NONE;
         tx_pending = false;
-        if (current_event.event_data.txdone.status == SMTC_MODEM_EVENT_TXDONE_NOT_SENT)
+        if (!sent)
         {
           if (tx_not_sent != UINT16_MAX) tx_not_sent++;
           Fault_Count(FAULT_CODE(FAULT_CAT_RADIO, FAULT_RADIO_TX_FAILED));
         }
+        /* Book what left; what did not stays for the next frame. */
+        if (done == UPLINK_REGULAR && sent)
+        {
+          CommitBlock(&block_waiting);
+          fault_frame_due = true;
+        }
+        else if (done == UPLINK_FAULTS)
+        {
+          if (sent) Fault_FrameAccepted();
+          else Fault_FrameNotSent();
+        }
+        else if (done == UPLINK_SETTINGS && sent)
+        {
+          settings_report_due = false;
+          settings_reported_at = SysTimeGetMcuTime().Seconds;
+        }
         /* At most one extra uplink per TXDONE: the fault frame first, the
-         * settings report with the TXDONE that follows it. */
+         * settings report with the TXDONE that follows it; each only when
+         * it leaves the band free for the next round. */
         {
           bool sent_extra = false;
           if (fault_frame_due)
           {
             fault_frame_due = false;
             /* Urgent entries now, the rest at most hourly (fault_report.h). */
-            if (Fault_FrameDue()) sent_extra = SendFaultFrame();
+            if (Fault_FrameDue() && ExtraFits()) sent_extra = SendFaultFrame();
           }
           if ((uint32_t)(SysTimeGetMcuTime().Seconds - settings_reported_at) >= SETTINGS_REPORT_PERIOD_S)
             settings_report_due = true;
-          if (!sent_extra && settings_report_due &&
-              current_event.event_data.txdone.status != SMTC_MODEM_EVENT_TXDONE_NOT_SENT)
+          if (!sent_extra && settings_report_due && sent && ExtraFits())
             (void)SendSettingsReport();
         }
         if (install_check_due)
@@ -1349,6 +1421,7 @@ static void EventCallback(void)
         // }
         /* USER CODE END EventCallback_2 */
         break;
+      }
 
       case SMTC_MODEM_EVENT_DOWNDATA:
         APP_LOG(TS_OFF, VLEVEL_M,  "Event received: DOWNDATA\r\n");
@@ -1535,9 +1608,10 @@ static void BuildBlock(payload_block_t *block)
   PulseCounter_Read(&block->count1, &block->count2);
 }
 
+/* At TXDONE of the frame that carried the block: what came in meanwhile stays. */
 static void CommitBlock(const payload_block_t *block)
 {
-  Solar_Reset(&solar_acc);
+  Solar_Subtract(&solar_acc, &solar_waiting);
   PulseCounter_Commit(block->count1, block->count2);
 }
 
@@ -1678,15 +1752,24 @@ static void SendTxData(uint8_t port)
   //   HAL_GPIO_WritePin(LED3_GPIO_Port, LED3_Pin, GPIO_PIN_RESET);
   // }
 
-  smtc_modem_return_code_t tx_status = smtc_modem_request_uplink(STACK_ID, uplink_port, false, AppDataBuffer, bufferSize);
-  if (tx_status == SMTC_MODEM_RC_OK)
+  /* A frame still waits for the band: this round is skipped, its counts and
+   * solar samples go with the next block. A request now would replace the
+   * waiting frame while LBM answers OK. */
+  smtc_modem_return_code_t tx_status = tx_pending ? SMTC_MODEM_RC_BUSY
+                                       : smtc_modem_request_uplink(STACK_ID, uplink_port, false, AppDataBuffer, bufferSize);
+  if (tx_pending)
   {
-    if (!tx_pending) tx_queued_at = SysTimeGetMcuTime().Seconds;
+    APP_LOG(TS_ON, VLEVEL_M, "Uplink still waiting in the modem, round skipped\r\n");
+  }
+  else if (tx_status == SMTC_MODEM_RC_OK)
+  {
+    tx_queued_at = SysTimeGetMcuTime().Seconds;
     tx_pending = true;
     failed_uplinks = 0U;
-    /* The modem took the block: the next one starts from here. */
-    CommitBlock(&block);
-    fault_frame_due = true;
+    /* Booked at TXDONE (CommitBlock). */
+    uplink_waiting = UPLINK_REGULAR;
+    block_waiting = block;
+    solar_waiting = solar_acc;
     if (installing)
     {
       Led_Flash(LED_1, 1U, 50U, 0U);

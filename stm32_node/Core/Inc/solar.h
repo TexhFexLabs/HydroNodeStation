@@ -67,6 +67,10 @@ typedef struct
 } solar_block_t;
 
 void Solar_Reset(solar_acc_t *acc);
+/* Removes the samples of a block that left (a copy of the accumulator taken
+ * when the block was built): what came in while it waited in the modem stays
+ * for the next block (2.2.2). */
+void Solar_Subtract(solar_acc_t *acc, const solar_acc_t *sent);
 void Solar_Add(solar_acc_t *acc, const solar_sample_t *s);
 /* Fields without a single valid sample carry 0xFFFF (charge rate: INT16_MIN);
  * sums saturate at 0xFFFE. */
