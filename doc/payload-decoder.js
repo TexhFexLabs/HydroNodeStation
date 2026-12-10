@@ -1,4 +1,4 @@
-/* HydroNodeStation decoder, firmware 2.2.1 (PCB 1.1).
+/* HydroNodeStation decoder, firmware 2.2.2 (PCB 1.1).
  * Every port has a fixed length. Ports 2 and 3 end in a 22-byte block
  * (solar, fuel gauge, board temperature, counters); port 4 is unchanged.
  * Firmware 1.x frames (port 2: 10 bytes, port 3: 12 bytes) still decode,
@@ -48,6 +48,9 @@ function faultEntry(code, detail) {
   } else if (base === 0x0545) {
     entry.text = "Status report, " + detail + " open " + (detail === 1 ? "problem follows" : "problems follow");
     entry.open_states = detail;
+  } else if (base === 0x0546) {
+    entry.text = detail === 0 ? "DevNonces used up, joins stopped" : "DevNonces running out, " + detail + " left";
+    entry.nonces_left = detail;
   } else if (base === 0x0614) {
     entry.text = "Device settings " + (SETTINGS_RESULTS[detail] || "result " + detail);
   } else if (category === 6) {

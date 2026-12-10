@@ -481,6 +481,9 @@ static void analyse(double years)
         bool clean = true;
         for (uint64_t x = d * DAY; x < (d + 1) * DAY; x += HOUR)
             if (!scen_gateway_up(x) || scen_modem_mode(x) != 0 || scen_component(C_GAUGE, x).mode != CS_OK) clean = false;
+        /* Flash that cannot be programmed: no DevNonce can be reserved, and a
+         * join without one would risk a reused nonce. Joins stop by design. */
+        if (W->program_fail_pct && d * DAY + DAY > W->program_fail_from && d * DAY < W->program_fail_to + DAY) clean = false;
         if (clean && W->ul_per_day[d] == 0 && W->day_soc_min[d] > 0.35)
             if (silent++ == 0) first_silent = d;
     }

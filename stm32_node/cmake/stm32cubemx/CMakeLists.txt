@@ -83,6 +83,7 @@ set(MX_Application_Src
     ${CMAKE_CURRENT_SOURCE_DIR}/../../Core/Src/board_temp.c
     ${CMAKE_CURRENT_SOURCE_DIR}/../../Core/Src/device_settings.c
     ${CMAKE_CURRENT_SOURCE_DIR}/../../Core/Src/link_check.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../Core/Src/devnonce_guard.c
     ${CMAKE_CURRENT_SOURCE_DIR}/../../Core/Src/solar.c
     ${CMAKE_CURRENT_SOURCE_DIR}/../../Core/Src/payload.c
     ${CMAKE_CURRENT_SOURCE_DIR}/../../Core/Src/fault_report.c

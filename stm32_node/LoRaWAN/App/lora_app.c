@@ -56,6 +56,7 @@
 #include "standby.h"
 #include "device_settings.h"
 #include "led.h"
+#include "devnonce_guard.h"
 /* USER CODE END Includes */
 
 /* External variables ---------------------------------------------------------*/
@@ -134,6 +135,7 @@ _Static_assert(NVM_CONFIG_OFFSET + sizeof(app_store_t) <= NVM_PAYLOAD_BYTES,
 #define SECURE_ELEMENT_CONTEXT_SIZE 0x2A0UL
 #define MODEM_CONTEXT_SIZE          0x10UL
 #define LORAWAN_CONTEXT_SIZE        0x28UL
+_Static_assert(LORAWAN_CONTEXT_SIZE == DEVNONCE_CTX_SIZE, "LBM LoRaWAN context is lr1_mac_nvm_context_t");
 
 /* USER CODE BEGIN PD */
 /**
@@ -253,6 +255,8 @@ static void CommitBlock(const payload_block_t *block);
 static void ProcessSensorEvents(void);
 static void ServicePower(void);
 static void ServiceJoin(void);
+static void EndJoinWindow(uint32_t now);
+static bool NonceReady(void);
 static void ReadBattery(void);
 static void StopSensorTimers(void);
 static void ReportPower(void);
@@ -555,8 +559,19 @@ static power_policy_t power_policy;
 static sensor_t battery_sample;
 static uint32_t battery_checked_at;
 static bool modem_started, credentials_ready, sensors_started, recovery_stopped;
-static uint32_t join_started_at, next_join_at, join_backoff_s = 300U;
+static uint32_t join_started_at, next_join_at;
 static bool join_attempt_active;
+/* Joins run in windows of at most JOIN_WINDOW_S or JOIN_WINDOW_ATTEMPTS
+ * failed JoinRequests, then pause with growing gaps up to 6 h (2.2.2). Every
+ * leave restarts LBM's own join duty cycle at 1/100, so the windows, not LBM,
+ * bound the joins: about 16 a day without a gateway instead of 230. */
+#define JOIN_WINDOW_S        300U
+#define JOIN_WINDOW_ATTEMPTS 4U
+static const uint16_t join_pause_min[] = {5U, 10U, 20U, 40U, 60U, 120U, 240U, 360U};
+static uint8_t join_pause_idx, join_window_fails;
+/* DevNonce reservation (devnonce_guard.h): a failed write stops the join. */
+static bool nonce_write_failed, nonce_exhausted;
+static uint16_t nonce_retry_s = 60U;   /* doubles per failed write, up to 1 h: each try erases a page */
 static uint32_t tx_queued_at;
 static bool tx_pending;
 static uint8_t failed_uplinks;
@@ -966,7 +981,7 @@ static void ServiceJoin(void)
     (void)smtc_modem_leave_network(STACK_ID);
     tx_pending = false;
     join_attempt_active = false;
-    join_backoff_s = 300U;
+    join_pause_idx = 0U;
     next_join_at = now;
   }
   smtc_modem_status_mask_t status = 0;
@@ -974,29 +989,75 @@ static void ServiceJoin(void)
   if (status & SMTC_MODEM_STATUS_JOINED)
   {
     join_attempt_active = false;
-    join_backoff_s = 300U;
+    join_pause_idx = 0U;
     return;
   }
   if (join_attempt_active)
   {
-    if ((uint32_t)(now - join_started_at) < 300U) return;
-    (void)smtc_modem_leave_network(STACK_ID);
-    join_attempt_active = false;
-    next_join_at = now + join_backoff_s;
-    Runtime_ExpectProgress(join_backoff_s + 600U);
-    if (join_backoff_s < 3600U) join_backoff_s *= 2U;
-    if (join_backoff_s > 3600U) join_backoff_s = 3600U;
+    if ((uint32_t)(now - join_started_at) >= JOIN_WINDOW_S) EndJoinWindow(now);
     return;
   }
   if ((int32_t)(now - next_join_at) < 0) return;
+  if (!NonceReady())
+  {
+    /* No flash write for the next nonce (battery, NVM): try again later.
+     * Exhausted nonces never come back; stay quiet but alive. */
+    uint32_t wait = nonce_exhausted ? 3600U : nonce_retry_s;
+    if (!nonce_exhausted && nonce_retry_s < 3600U) nonce_retry_s = (uint16_t)(nonce_retry_s * 2U > 3600U ? 3600U : nonce_retry_s * 2U);
+    next_join_at = now + wait;
+    Runtime_ExpectProgress(wait + 600U);
+    return;
+  }
   if (smtc_modem_join_network(STACK_ID) == SMTC_MODEM_RC_OK)
   {
     StartPhaseFlash(1U, 50U, false);
     join_attempt_active = true;
     join_started_at = now;
-    Runtime_ExpectProgress(600U);
+    join_window_fails = 0U;
+    Runtime_ExpectProgress(JOIN_WINDOW_S + 600U);
   }
   else next_join_at = now + 60U;
+}
+
+/* Leave, so LBM stops retrying, and pause: 5, 10, 20, 40, 60 min, 2, 4, 6 h. */
+static void EndJoinWindow(uint32_t now)
+{
+  (void)smtc_modem_leave_network(STACK_ID);
+  join_attempt_active = false;
+  uint32_t pause = (uint32_t)join_pause_min[join_pause_idx] * 60U;
+  if (join_pause_idx + 1U < sizeof join_pause_min / sizeof join_pause_min[0]) join_pause_idx++;
+  next_join_at = now + pause;
+  Runtime_ExpectProgress(pause + 600U);
+}
+
+/* True when flash covers the nonce of the next JoinRequest; writes a new
+ * block when it does not. An unreadable store keeps the documented fallback
+ * (join with what LBM has, reported as 0x0543); a failed write or the end of
+ * the 16-bit range stops the join. */
+static bool NonceReady(void)
+{
+  uint16_t current = lorawan_api_devnonce_get(STACK_ID);
+  if (current >= DEVNONCE_LAST)
+  {
+    if (!nonce_exhausted) Fault_Event(FAULT_CODE(FAULT_CAT_SYSTEM, FAULT_SYS_DEVNONCE), 0U);
+    nonce_exhausted = true;
+    return false;
+  }
+  uint8_t stored[DEVNONCE_CTX_SIZE];
+  if (!Nvm_Read(0U, stored, sizeof stored)) return true;
+  if (!DevNonce_Covered(stored, true, current) && DevNonce_CtxValid(stored))
+  {
+    DevNonce_Set(stored, DevNonce_Reserve(current));
+    if (!Nvm_Write(0U, stored, sizeof stored))
+    {
+      nonce_write_failed = true;
+      Runtime_NoteNvmError(Nvm_LastError());
+      return false;
+    }
+  }
+  nonce_write_failed = false;
+  nonce_retry_s = 60U;
+  return true;
 }
 
 static void ProcessSensorEvents(void)
@@ -1109,6 +1170,22 @@ static void StoreContext(const modem_context_type_t type, uint32_t offset, const
    * so causes the nonce reuse it was meant to prevent, right in the JoinAccept
    * window. Count it and report it in the 0x12 diagnostic instead. */
   if (!ContextRange(type,offset,size,&address)) { Runtime_NoteNvmError(NVM_ERR_CONTEXT); return; }
+  if (type == CONTEXT_LORAWAN_STACK && offset == 0U && size == DEVNONCE_CTX_SIZE)
+  {
+    /* LBM stores its DevNonce after every JoinRequest. Flash keeps a block
+     * ahead instead and is written once per DEVNONCE_BLOCK joins. A failed
+     * write means the next nonce is not covered: the join window ends at the
+     * JOINFAIL that follows, before the next JoinRequest. */
+    uint8_t stored[DEVNONCE_CTX_SIZE], out[DEVNONCE_CTX_SIZE];
+    bool readable = Nvm_Read(address, stored, sizeof stored);
+    if (!DevNonce_Persist(stored, readable, buffer, out)) return;
+    if (!Nvm_Write(address, out, sizeof out))
+    {
+      nonce_write_failed = true;
+      Runtime_NoteNvmError(Nvm_LastError());
+    }
+    return;
+  }
   if (!Nvm_Write(address,buffer,size)) { Runtime_NoteNvmError(Nvm_LastError()); }
 }
 
@@ -1185,6 +1262,13 @@ static void EventCallback(void)
         // }
         /* USER CODE END EventCallback_1 */
         StartPhaseFlash(2U, 100U, false);
+        join_pause_idx = 0U;
+        {
+          /* Nonces running out: tell the backend while it still can listen. */
+          uint16_t nonce = lorawan_api_devnonce_get(STACK_ID);
+          if (nonce >= DEVNONCE_WARN)
+            Fault_Event(FAULT_CODE(FAULT_CAT_SYSTEM, FAULT_SYS_DEVNONCE), (uint16_t)(DEVNONCE_LAST - nonce));
+        }
         /* The backend learns the values after every join, behind the boot frame. */
         settings_report_due = true;
         /* Static node: let the network server drive the data rate. */
@@ -1287,8 +1371,15 @@ static void EventCallback(void)
 
       case SMTC_MODEM_EVENT_JOINFAIL:
         APP_LOG(TS_OFF, VLEVEL_M,  "Event received: JOINFAIL\r\n");
-        /* LBM retries on its own: each failed attempt marks the next one. */
+        /* LBM retries on its own: each failed attempt marks the next one.
+         * The window ends after JOIN_WINDOW_ATTEMPTS, at once when the next
+         * nonce is not covered by flash or would wrap. */
         StartPhaseFlash(1U, 50U, false);
+        join_window_fails = (uint8_t)(join_window_fails + 1U + current_event.missed_events);
+        if (join_attempt_active &&
+            (join_window_fails >= JOIN_WINDOW_ATTEMPTS || nonce_write_failed ||
+             lorawan_api_devnonce_get(STACK_ID) >= DEVNONCE_LAST))
+          EndJoinWindow(SysTimeGetMcuTime().Seconds);
         smtc_modem_get_status(STACK_ID, &status_mask);
         /* USER CODE BEGIN EventCallback_4 */
         /* Check if the device has already joined a network */

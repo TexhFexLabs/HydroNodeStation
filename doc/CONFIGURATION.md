@@ -231,6 +231,7 @@ Parts for `0x01`/`0x02`: `0x01` SHT45, `0x02` BMP390, `0x03` LTR390, `0x04` SCD4
 | `0x0543` | NVM error | last NVM error code |
 | `0x0544` | Option byte IWDG_STDBY not cleared, no Standby | 0 |
 | `0x0545` | Status report (command `12`, firmware 2.1.1) | number of open states that follow |
+| `0x0546` | DevNonces running out (firmware 2.2.2): sent with every join from nonce `0xF000` on; 0 = used up, the station no longer joins | nonces left |
 | `0x054F` | Queue overflow | dropped entries |
 
 Restart reasons (high byte of `0x0540`): 0 none, 1 HAL, 2 CPU, 3 modem, 4 missing progress, 5 NVM, 6 LSE, 7 command `FF`, 8 Standby wake-up. Reset flags (low byte): bit 0 pin, 1 brown-out, 2 software, 3 IWDG, 4 WWDG, 5 low-power, 6 option byte, bit 7 free.
@@ -239,7 +240,7 @@ Examples: `0102 0077` = BMP390 not found at start; `0205 0004` = SPS30 read erro
 
 **Sending.** States (`0x01`-`0x03`) are reported once on entry and once on exit; repeated errors while a state is active add nothing. Events are reported per occurrence, except `0x0431`/`0x0432`: they are counted and reported once a day, only when the count is not 0. After every boot, once after the join, `0x0540` and `0x0541` leave in one frame.
 
-Entries are urgent or normal. Urgent: boot info (`0x0540`-`0x0542`, `0x0544`), status report `0x0545`, rejoin `0x0430`, part not found (`0x01`), supply (`0x03`) and command acknowledgements (`0x06`). They make a frame due with the next regular uplink. Everything else (read errors, NVM, the daily counters, overflow) waits until an hour has passed since the last fault frame, or rides along with an urgent one. A frame carries up to 8 entries, so a burst costs one uplink.
+Entries are urgent or normal. Urgent: boot info (`0x0540`-`0x0542`, `0x0544`), status report `0x0545`, DevNonce `0x0546`, rejoin `0x0430`, part not found (`0x01`), supply (`0x03`) and command acknowledgements (`0x06`). They make a frame due with the next regular uplink. Everything else (read errors, NVM, the daily counters, overflow) waits until an hour has passed since the last fault frame, or rides along with an urgent one. A frame carries up to 8 entries, so a burst costs one uplink.
 
 A part whose read errors open again within 6 h of its last report is flapping: the new open is reported, but "resolved" follows only after 6 h of good reads, and its detail counts every failed read since the open. One open and close per part and 6 h, at most one more open.
 

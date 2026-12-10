@@ -74,6 +74,7 @@ with tempfile.TemporaryDirectory(prefix='hydronode-tests-') as temp:
     compile_run(tmp, 'svec', [tmp/'svec.c', ROOT/'Core/Src/device_settings.c', ROOT/'Core/Src/power_policy.c'])
     compile_run(tmp, 'faults', [ROOT/'tests/test_fault_report.c', ROOT/'Core/Src/fault_report.c'])
     compile_run(tmp, 'linkcheck', [ROOT/'tests/test_link_check.c', ROOT/'Core/Src/link_check.c'])
+    compile_run(tmp, 'devnonce', [ROOT/'tests/test_devnonce.c', ROOT/'Core/Src/devnonce_guard.c'])
     gauge = function('Core/Src/max17048.c', 'static uint16_t max17048_soc_x100(uint16_t raw)') + '\n' + \
             function('Core/Src/max17048.c', 'static int16_t max17048_crate_x100(uint16_t raw)')
     (tmp/'gauge.c').write_text(r'''

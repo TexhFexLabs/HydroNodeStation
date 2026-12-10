@@ -30,7 +30,7 @@ SCENARIOS = [('normal', 3), ('longrun', 6), ('dark', 1), ('dark-noopt', 0.5), ('
 FIRMWARE = ['LoRaWAN/App/app_lorawan.c', 'Core/Src/sys_sensors.c', 'Core/Src/runtime_health.c',
             'Core/Src/standby.c', 'Core/Src/power_policy.c', 'Core/Src/device_settings.c',
             'Core/Src/fault_report.c', 'Core/Src/link_check.c', 'Core/Src/solar.c', 'Core/Src/payload.c',
-            'Core/Src/pulse_counter.c', 'Core/Src/board_temp.c', 'Core/Src/nvm_store.c',
+            'Core/Src/pulse_counter.c', 'Core/Src/board_temp.c', 'Core/Src/nvm_store.c', 'Core/Src/devnonce_guard.c',
             'Utilities/timer/stm32_timer.c']
 SIMSRC = ['sim_main.c', 'sim_hw.c', 'sim_modem.c', 'fw_glue.c']
 

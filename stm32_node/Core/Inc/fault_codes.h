@@ -61,6 +61,7 @@
 #define FAULT_SYS_NVM             0x43U  /* detail: last NVM error code */
 #define FAULT_SYS_NO_IWDG_STDBY   0x44U  /* option byte IWDG_STDBY not cleared */
 #define FAULT_SYS_STATUS          0x45U  /* status report (command 0x12, 2.1.1); detail: open states that follow */
+#define FAULT_SYS_DEVNONCE        0x46U  /* DevNonces running out (2.2.2); detail: nonces left, 0 = joins stopped */
 #define FAULT_SYS_OVERFLOW        0x4FU  /* detail: dropped entries */
 
 /* 0x0540 detail high byte: restart reason from RTC backup DR6, see
