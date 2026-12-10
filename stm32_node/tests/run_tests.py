@@ -33,6 +33,7 @@ with tempfile.TemporaryDirectory(prefix='hydronode-tests-') as temp:
     test_sps30.run(ROOT, tmp)
     test_scd41.run(ROOT, tmp)
     compile_run(tmp, 'power', [ROOT/'tests/test_power.c', ROOT/'Core/Src/power_policy.c'])
+    compile_run(tmp, 'boardtemp', [ROOT/'tests/test_board_temp.c', ROOT/'Core/Src/board_temp.c'])
     compile_run(tmp, 'nvm', [ROOT/'tests/test_nvm.c', ROOT/'Core/Src/nvm_store.c'])
     compile_run(tmp, 'solar', [ROOT/'tests/test_solar.c', ROOT/'Core/Src/solar.c'])
     compile_run(tmp, 'pulse', [ROOT/'tests/test_pulse_counter.c', ROOT/'Core/Src/pulse_counter.c'])

@@ -44,6 +44,7 @@
 #include "power_policy.h"
 #include "runtime_health.h"
 #include "max17048.h"
+#include "board_temp.h"
 #include "i2c.h"
 #include "nvm_store.h"
 #include "link_check.h"
@@ -255,6 +256,9 @@ static void ServiceJoin(void);
 static void ReadBattery(void);
 static void StopSensorTimers(void);
 static void ReportPower(void);
+static void UpdateBoardTemperature(void);
+static void BatteryLoadUntil(uint32_t seconds_from_now);
+static bool BatteryLoaded(void);
 static void ReportNvm(void);
 static bool SendFaultFrame(void);
 static void processRxData(const uint8_t *payload, uint8_t size, const smtc_modem_dl_metadata_t *metadata);
@@ -573,6 +577,18 @@ static uint8_t install_uplinks, install_checks;
 static bool led_start_phase = true;
 /* Power mode the current round's pre-measurements were planned with. */
 static power_mode_t planned_mode;
+/* The SPS30 fan pulls a cold cell 150 to 280 mV down. Battery readings
+ * until battery_load_until neither feed the power policy nor the payload;
+ * gauge charge-rate samples wait GAUGE_SETTLE_S longer (the gauge converts
+ * every 45 s in hibernate and carries the dip into its rate). */
+#define SPS30_LOAD_MARGIN_S 30U
+#define BATTERY_SETTLE_S     2U
+#define GAUGE_SETTLE_S     180U
+static uint32_t battery_load_until, gauge_settle_until;
+/* Board temperature: filtered, feeds the gauge and the charge inhibit. */
+static board_temp_t board_temp;
+static bool board_temp_read_ok;
+static volatile bool charge_inhibited;
 
 /* USER CODE END PV */
 
@@ -678,6 +694,8 @@ void LoRaWAN_Init(void)
 #endif /* (LOW_POWER_DISABLE) && (LOW_POWER_DISABLE == 0) */
   Settings_Load();
   (void)MAX17048_Init();
+  BoardTemp_Init(&board_temp);
+  BatteryLoadUntil(0U);
   (void)EnvSensors_Read(&battery_sample, SENSOR_FLAG_ONLY_BATTERY);
   PowerPolicy_Init(&power_policy, &settings.th, battery_sample.battery_voltage,
                    (battery_sample.valid & SENSOR_VALID_BATTERY) != 0U);
@@ -768,12 +786,58 @@ void LoRaWAN_Process(void)
 
 static void ReadBattery(void)
 {
-  (void)EnvSensors_Read(&battery_sample, SENSOR_FLAG_ONLY_BATTERY);
+  sensor_t sample;
+  (void)EnvSensors_Read(&sample, SENSOR_FLAG_ONLY_BATTERY);
   battery_checked_at = SysTimeGetMcuTime().Seconds;
+  UpdateBoardTemperature();
+  /* A valid reading under the SPS30 fan says how much the cell sags, not how
+   * full it is: keep the last idle reading. Without one, take it anyway. */
+  if ((sample.valid & SENSOR_VALID_BATTERY) && BatteryLoaded() &&
+      (battery_sample.valid & SENSOR_VALID_BATTERY))
+  {
+    APP_LOG(TS_ON, VLEVEL_M, "VBAT=%u mV under load, kept %u mV\r\n",
+            (unsigned)sample.battery_voltage, (unsigned)battery_sample.battery_voltage);
+    return;
+  }
+  battery_sample = sample;
   PowerPolicy_Update(&power_policy, battery_sample.battery_voltage,
                      (battery_sample.valid & SENSOR_VALID_BATTERY) != 0U,
                      battery_checked_at);
   ReportPower();
+}
+
+static void BatteryLoadUntil(uint32_t seconds_from_now)
+{
+  uint32_t now = SysTimeGetMcuTime().Seconds;
+  battery_load_until = now + seconds_from_now;
+  gauge_settle_until = battery_load_until + GAUGE_SETTLE_S;
+}
+
+static bool BatteryLoaded(void)
+{
+  return (int32_t)(SysTimeGetMcuTime().Seconds - battery_load_until) < 0;
+}
+
+/* MCU die temperature, next to the cell in the enclosure. Read with every
+ * battery check, also in RECOVERY, so a charge inhibit is lifted when it
+ * warms up. */
+static void UpdateBoardTemperature(void)
+{
+  int16_t t_x100;
+  board_temp_read_ok = SYS_ReadBoardTemperature(&t_x100);
+  if (board_temp_read_ok && !BoardTemp_Accept(&board_temp, t_x100))
+    APP_LOG(TS_ON, VLEVEL_M, "Board temperature %d [0.01degC] rejected\r\n", (int)t_x100);
+  if (!board_temp.valid) return;
+  (void)MAX17048_SetRcomp(MAX17048_RcompForTemp(board_temp.last_x100));
+  bool inhibit = BoardTemp_ChargeInhibit(charge_inhibited, &board_temp);
+  if (inhibit != charge_inhibited)
+  {
+    charge_inhibited = inhibit;
+    APP_LOG(TS_ON, VLEVEL_M, "Charging %s at %d [0.01degC]\r\n", inhibit ? "inhibited" : "allowed",
+            (int)board_temp.last_x100);
+    if (inhibit) BQ25185_ChargeDisable();
+    else BQ25185_ChargeEnable();
+  }
 }
 
 /* Supply states on fPort 99: SAVE 0x0320, RECOVERY 0x0321 and three invalid
@@ -867,6 +931,7 @@ static void ServicePower(void)
     {
       /* Also after a MCU-only reset: sensors may still be measuring. */
       shutdown_pending = EnvSensors_Sleep() != 0;
+      BatteryLoadUntil(BATTERY_SETTLE_S);
       if (shutdown_pending) (void)I2C2_RecoverBus();
     }
     sensors_started = false;
@@ -947,6 +1012,7 @@ static void ProcessSensorEvents(void)
   {
     result |= SPS30_StopMeasurement();
     result |= SPS30_Sleep();
+    BatteryLoadUntil(BATTERY_SETTLE_S);
   }
   /* Do not start a stale premeasurement after its intended uplink. */
   if ((int32_t)(SysTimeGetMcuTime().Seconds - next_measurement_at) >= 0)
@@ -958,7 +1024,11 @@ static void ProcessSensorEvents(void)
     result |= EnvSensors_RestartPreMeasurement(SENSOR_FLAG_CO2);
   /* The PM measurement (1.6 C each) runs in NORMAL only. */
   if ((pending & EVENT_SPS_START) && power_policy.mode == POWER_NORMAL)
+  {
+    /* Until the uplink stops it, with a margin for a late round. */
+    BatteryLoadUntil(SPS30_PRE_MEASUREMENT_TIME_MS / 1000U + SPS30_LOAD_MARGIN_S);
     result |= EnvSensors_StartPreMeasurement(SENSOR_FLAG_SPS30);
+  }
   if (result != 0)
     (void)I2C2_RecoverBus();
 }
@@ -1347,11 +1417,16 @@ static void BuildBlock(payload_block_t *block)
   /* Also re-acknowledges a pending MAX17048 alert; sentinels on failure. */
   (void)MAX17048_ReadGauge(&gauge);
   block->soc_x100 = gauge.soc_x100;
-  /* Mean of the 8 s samples; the snapshot only when the block has none. */
-  block->crate_x100 = (solar.crate_x100 != SOLAR_CRATE_MISSING) ? solar.crate_x100 : gauge.crate_x100;
-  bool temperature_ok = SYS_ReadBoardTemperature(&block->board_t_x100);
-  if (!temperature_ok) block->board_t_x100 = INT16_MIN;
-  Fault_ComponentResult(FAULT_COMP_TEMP_SENSOR, temperature_ok, 0U);
+  /* Mean of the 8 s samples; the snapshot only when the block has none and
+   * the gauge has settled after the SPS30 fan, else missing. */
+  bool gauge_settled = (int32_t)(SysTimeGetMcuTime().Seconds - gauge_settle_until) >= 0;
+  block->crate_x100 = (solar.crate_x100 != SOLAR_CRATE_MISSING) ? solar.crate_x100
+                      : gauge_settled ? gauge.crate_x100 : MAX17048_CRATE_INVALID;
+  /* Read with this round's battery check; an outlier the filter rejected is
+   * sent as missing, not as the last value. */
+  block->board_t_x100 = (board_temp_read_ok && board_temp.valid && board_temp.rejects == 0U)
+                        ? board_temp.last_x100 : INT16_MIN;
+  Fault_ComponentResult(FAULT_COMP_TEMP_SENSOR, board_temp_read_ok, 0U);
   PulseCounter_Read(&block->count1, &block->count2);
 }
 
@@ -1406,10 +1481,15 @@ static void SendTxData(uint8_t port)
   {
     (void)SPS30_StopMeasurement();
     (void)SPS30_Sleep();
+    BatteryLoadUntil(BATTERY_SETTLE_S);
   }
 
   /* Read sensors */
   EnvSensors_Read(&sensor_data, sensor_flags);
+  /* The payload carries the idle cell voltage, not the sag under the fan. */
+  if ((sensor_data.valid & SENSOR_VALID_BATTERY) && BatteryLoaded() &&
+      (battery_sample.valid & SENSOR_VALID_BATTERY))
+    sensor_data.battery_voltage = battery_sample.battery_voltage;
 
   /* Log raw stored values (scaling noted in unit label). Receiver / human
    * reader converts: T/100 = degC, RH/100 = %, P/10 = hPa. */
@@ -1459,6 +1539,7 @@ static void SendTxData(uint8_t port)
       {
         last_sps30_clean_timestamp = current_time_s;
         UTIL_TIMER_Start(&Sps30CleanupTimer);
+        BatteryLoadUntil(SPS30_CLEANING_DURATION_MS / 1000U + SPS30_LOAD_MARGIN_S);
         cleaning_triggered = true;
       } else
       {
@@ -1473,6 +1554,7 @@ static void SendTxData(uint8_t port)
         (void)I2C2_RecoverBus();
         (void)SPS30_Init();
       }
+      BatteryLoadUntil(BATTERY_SETTLE_S);
     }
   }
 
@@ -1636,6 +1718,7 @@ static void processRxData(const uint8_t *payload, uint8_t size, const smtc_modem
       if (measurement_started && (SPS30_StartFanCleaning() == SPS30_STATUS_OK))
       {
         UTIL_TIMER_Start(&Sps30CleanupTimer);
+        BatteryLoadUntil(SPS30_CLEANING_DURATION_MS / 1000U + SPS30_LOAD_MARGIN_S);
         cleaning_started = true;
         last_sps30_clean_timestamp = SysTimeGetMcuTime().Seconds;
         APP_LOG(TS_ON, VLEVEL_M, "SPS30 fan cleaning started\r\n");
@@ -1839,7 +1922,8 @@ static void SampleSolar(void)
   sample.adc_valid = SYS_ReadSolarMv(&sample.adc_mv);
   Fault_ComponentResult(FAULT_COMP_SOLAR_ADC, sample.adc_valid, 0U);
   /* CRATE moves in 0.208 %/h steps; the block carries the mean of all samples. */
-  sample.crate_valid = MAX17048_ReadCrate(&sample.crate_x100) == MAX17048_OK;
+  sample.crate_valid = (int32_t)(SysTimeGetMcuTime().Seconds - gauge_settle_until) >= 0 &&
+                       MAX17048_ReadCrate(&sample.crate_x100) == MAX17048_OK;
   Solar_Add(&solar_acc, &sample);
 }
 
@@ -1851,7 +1935,8 @@ static void ChargerSafetyTimerReset(void)
 
 static void OnChargerCeTimerEvent(void *context)
 {
-  BQ25185_ChargeEnable();
+  /* End of the safety-timer pulse; stays off while charging is inhibited. */
+  if (!charge_inhibited) BQ25185_ChargeEnable();
 }
 
 static void OnChargerSafetyTimerEvent(void *context)

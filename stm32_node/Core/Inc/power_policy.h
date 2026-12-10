@@ -4,8 +4,10 @@
 #include <stdbool.h>
 /* Battery thresholds in pack mV (1S LiPo: pack = cell). Defaults for the
  * station's LiPo; changeable by downlink 0x14 (firmware 2.1) and kept in NVM.
- *   NORMAL -> SAVE      below save, back at save + POWER_SAVE_EXIT_MV
- *   -> RECOVERY         below recovery (or 3 invalid readings), radio off
+ *   NORMAL -> SAVE      POWER_CONFIRM_READINGS valid readings below save in a
+ *                       row, back at save + POWER_SAVE_EXIT_MV
+ *   -> RECOVERY         POWER_CONFIRM_READINGS valid readings below recovery in
+ *                       a row (or 3 invalid readings), radio off
  *   RECOVERY -> Standby two valid readings below standby in a row
  *   RECOVERY -> running resume or more, stable for POWER_RESTART_STABLE_S
  * Validate against the actual cell and its protection circuit. */
@@ -18,6 +20,10 @@ typedef struct { uint16_t save, recovery, standby, resume; } power_thresholds_t;
     ((power_thresholds_t){POWER_DEFAULT_SAVE_MV, POWER_DEFAULT_RECOVERY_MV, \
                           POWER_DEFAULT_STANDBY_MV, POWER_DEFAULT_RESUME_MV})
 #define POWER_SAVE_EXIT_MV          150U
+/* A single reading never lowers the mode: a load step (SPS30 fan, radio) on a
+ * cold cell pulls it 150 to 280 mV down for seconds (field data, December
+ * 2026). Readings are taken at least POWER_CHECK_S apart when idle. */
+#define POWER_CONFIRM_READINGS      2U
 /* Rules shared with backend, web, apps and ESP firmware (Power-Sync §5). */
 #define POWER_PACK_MIN_MV           2800U
 #define POWER_PACK_MAX_MV           4200U
@@ -35,7 +41,7 @@ typedef struct {
     power_thresholds_t th;
     power_mode_t mode;
     uint32_t recovery_since;
-    uint8_t stable, failures, low;
+    uint8_t stable, failures, low, below_save, below_recovery;
     bool standby;
 } power_policy_t;
 bool PowerPolicy_Validate(const power_thresholds_t *t);

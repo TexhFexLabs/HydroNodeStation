@@ -27,29 +27,35 @@ void PowerPolicy_SetThresholds(power_policy_t *p, const power_thresholds_t *t)
     p->th = *t;
 }
 
+static uint8_t count_up(uint8_t n) { return n < UINT8_MAX ? (uint8_t)(n + 1U) : n; }
+
 void PowerPolicy_Update(power_policy_t *p, uint16_t mv, bool valid, uint32_t now)
 {
     if (!valid)
     {
-        /* A missing reading is no undervoltage: it never leads to Standby. */
+        /* A missing reading is no undervoltage: it never leads to Standby,
+         * and it breaks a row of low readings. */
         p->low = 0;
         p->standby = false;
         p->stable = 0;
+        p->below_save = 0;
+        p->below_recovery = 0;
         if (p->failures < 3U) { p->failures++; }
         if (p->failures >= 3U) { p->mode = POWER_RECOVERY; }
         return;
     }
     p->failures = 0;
-    if (mv < p->th.recovery)
+    p->below_save = mv < p->th.save ? count_up(p->below_save) : 0U;
+    p->below_recovery = mv < p->th.recovery ? count_up(p->below_recovery) : 0U;
+    p->low = mv < p->th.standby ? count_up(p->low) : 0U;
+    if (mv < p->th.recovery &&
+        (p->mode == POWER_RECOVERY || p->below_recovery >= POWER_CONFIRM_READINGS))
     {
         p->mode = POWER_RECOVERY;
         p->stable = 0;
-        if (mv < p->th.standby) { if (p->low < 2U) { p->low++; } }
-        else { p->low = 0; }
         p->standby = p->low >= 2U;
         return;
     }
-    p->low = 0;
     p->standby = false;
     uint32_t save_exit = (uint32_t)p->th.save + POWER_SAVE_EXIT_MV;
     if (p->mode == POWER_RECOVERY)
@@ -59,7 +65,10 @@ void PowerPolicy_Update(power_policy_t *p, uint16_t mv, bool valid, uint32_t now
         if ((uint32_t)(now - p->recovery_since) >= POWER_RESTART_STABLE_S)
         { p->mode = mv >= save_exit ? POWER_NORMAL : POWER_SAVE; }
     }
-    else if (mv < p->th.save) { p->mode = POWER_SAVE; }
+    else if (mv < p->th.save)
+    {
+        if (p->below_save >= POWER_CONFIRM_READINGS) { p->mode = POWER_SAVE; }
+    }
     else if (mv >= save_exit) { p->mode = POWER_NORMAL; }
 }
 
