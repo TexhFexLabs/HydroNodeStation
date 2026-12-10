@@ -95,6 +95,13 @@ int32_t EnvSensors_Init(void);
 #define SENSOR_INVALID_U16  UINT16_MAX
 #define SENSOR_INVALID_T    INT16_MIN
 int32_t EnvSensors_Sleep(void);
+/* SPS30 back to rest after a measurement or fan cleaning. One that does not
+ * stop may keep its fan running (about 85 mA): then the +5 V rail goes off,
+ * and EnvSensors_Sps30PowerUp() brings it back before the next start.
+ * Returns 0 when the sensor stopped and sleeps. */
+int32_t EnvSensors_StopSps30(void);
+/* +5 V rail on again after a cut, SPS30 initialised; no-op while it is on. */
+void EnvSensors_Sps30PowerUp(void);
 #define SENSOR_FLAG_CO2   (1U << 0)         /*!< Read SCD41 CO2 this cycle */
 #define SENSOR_FLAG_SPS30 (1U << 1)         /*!< Read SPS30 particulates this cycle */
 #define SENSOR_FLAG_ONLY_BATTERY (1U << 2)  /*!< Read only battery voltage */

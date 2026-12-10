@@ -18,6 +18,10 @@ int main(void)
     assert(be(f, 0) == 0x0540 && be(f, 2) == 0x0003 && be(f, 4) == 0x0541 && be(f, 6) == 0x0200);
     /* Not accepted (duty cycle): the same frame comes again. */
     assert(Fault_BuildFrame(f) == 8U && be(f, 0) == 0x0540);
+    /* Accepted by the modem but not sent (TXDONE not sent, 2.2.2): kept. */
+    Fault_FrameNotSent();
+    assert(Fault_Pending() == 2U);
+    assert(Fault_BuildFrame(f) == 8U && be(f, 0) == 0x0540);
     Fault_FrameAccepted();
     assert(Fault_Pending() == 0U);
 

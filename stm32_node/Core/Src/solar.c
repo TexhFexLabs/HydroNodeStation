@@ -15,6 +15,16 @@ void Solar_Reset(solar_acc_t *acc)
     *acc = (solar_acc_t){ 0 };
 }
 
+#define SUB(f) acc->f = acc->f >= sent->f ? acc->f - sent->f : 0U
+void Solar_Subtract(solar_acc_t *acc, const solar_acc_t *sent)
+{
+    SUB(ina_n); SUB(adc_n); SUB(sun_n); SUB(any_n); SUB(crate_n);
+    SUB(sum_mv); SUB(sum_01ma); SUB(sum_uw); SUB(sum_adc_mv);
+    acc->sum_crate -= sent->sum_crate;
+    if (acc->crate_n == 0U) { acc->sum_crate = 0; }
+}
+#undef SUB
+
 void Solar_Add(solar_acc_t *acc, const solar_sample_t *s)
 {
     uint32_t p_uw = 0U;

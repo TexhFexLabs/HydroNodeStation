@@ -1,6 +1,8 @@
 #include "power_policy.h"
 
 #define RESUME_TAG 0x52530000UL /* "RS" in the upper half of the backup word */
+#define LOCKOUT_TAG 0x4C000000UL /* "L" in the top byte, seconds below */
+#define LOCKOUT_MAX 0x00FFFFFFUL
 
 bool PowerPolicy_Validate(const power_thresholds_t *t)
 {
@@ -91,18 +93,29 @@ void PowerPolicy_Update(power_policy_t *p, uint16_t mv, bool valid, uint32_t now
 {
     if (!valid)
     {
-        /* A missing reading is no undervoltage: it never leads to Standby,
-         * and it breaks a row of low readings. */
+        /* A missing reading is no undervoltage: it never leads to RECOVERY
+         * or Standby, and it breaks a row of low readings. The station keeps
+         * the network; only after a while does it fall back to the SAVE plan.
+         * RECOVERY (a boot without a reading included) is left only on valid
+         * readings at or above resume. */
         p->low = 0;
         p->standby = false;
         p->stable = 0;
         p->below_save = 0;
         p->below_recovery = 0;
-        if (p->failures < 3U) { p->failures++; }
-        if (p->failures >= 3U) { p->mode = POWER_RECOVERY; }
+        if (p->failures == 0U) { p->failed_since = now; }
+        p->failures = count_up(p->failures);
+        if (p->mode != POWER_RECOVERY && p->failures >= POWER_UNKNOWN_READINGS &&
+            (uint32_t)(now - p->failed_since) >= POWER_UNKNOWN_AFTER_S)
+        {
+            p->unknown = true;
+            p->voltage_mode = POWER_SAVE;
+            p->mode = running_mode(p);
+        }
         return;
     }
     p->failures = 0;
+    p->unknown = false;
     p->below_save = mv < p->th.save ? count_up(p->below_save) : 0U;
     p->below_recovery = mv < p->th.recovery ? count_up(p->below_recovery) : 0U;
     p->low = mv < p->th.standby ? count_up(p->low) : 0U;
@@ -146,6 +159,20 @@ uint16_t PowerPolicy_UnpackResume(uint32_t word)
     if ((word & 0xFFFF0000UL) != RESUME_TAG || mv < POWER_PACK_MIN_MV || mv > POWER_PACK_MAX_MV)
         return POWER_DEFAULT_RESUME_MV;
     return mv;
+}
+
+uint32_t PowerPolicy_LockoutSeconds(uint32_t word)
+{
+    return (word & ~LOCKOUT_MAX) == LOCKOUT_TAG ? word & LOCKOUT_MAX : 0U;
+}
+
+uint32_t PowerPolicy_LockoutAdd(uint32_t word, uint16_t mv, bool valid, uint32_t elapsed_s)
+{
+    uint32_t s = PowerPolicy_LockoutSeconds(word);
+    if (!valid) { return LOCKOUT_TAG | s; }
+    if (mv < POWER_DEFAULT_RESUME_MV) { return LOCKOUT_TAG; }
+    s = elapsed_s >= LOCKOUT_MAX - s ? LOCKOUT_MAX : s + elapsed_s;
+    return LOCKOUT_TAG | s;
 }
 
 uint8_t PowerPolicy_Measurements(power_mode_t mode, uint8_t round)

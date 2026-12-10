@@ -13,8 +13,10 @@ extern "C" {
  * both rails are off.
  * - 3V3SWITCHABLE (U1, EN3V3SW = PA8): nothing of this station hangs on it,
  *   so it stays off. Later sensors on that rail only need to activate it.
- * - +5 V (U4, EN5V = PA9): SPS30 supply, on from boot and kept on; the
- *   SPS30 sleeps over I2C between measurements. */
+ * - +5 V (U4, EN5V = PA9): SPS30 supply, on from boot; the SPS30 sleeps
+ *   over I2C between measurements. Cut in RECOVERY and whenever the SPS30
+ *   does not stop (EnvSensors_StopSps30), powered again before its next
+ *   start (EnvSensors_Sps30PowerUp). */
 typedef enum { POWER_RAIL_3V3SW, POWER_RAIL_5V } power_rail_t;
 
 /* TPS63900 td(EN) 1.5 ms plus soft start, with margin (POWER_ANALYSIS F6). */

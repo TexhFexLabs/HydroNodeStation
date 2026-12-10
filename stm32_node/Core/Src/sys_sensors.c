@@ -31,6 +31,7 @@
 #include "max17048.h"
 #include "scd41.h"
 #include "sps30.h"
+#include "power_rail.h"
 #include "i2c.h"
 #include "sys_app.h"
 #include "adc_if.h"
@@ -244,6 +245,12 @@ int32_t EnvSensors_Init(void)
     if (!found) APP_LOG(TS_OFF, VLEVEL_M, "SCD41 not found\r\n");
   }
 
+  /* RECOVERY or a stuck SPS30 may have cut the +5 V rail. */
+  if (!PowerRail_IsOn(POWER_RAIL_5V))
+  {
+    PowerRail_5V_Activate();
+    HAL_Delay(POWER_RAIL_SPS30_BOOT_MS);
+  }
   found = SPS30_Init() == SPS30_STATUS_OK;
   Fault_ComponentInit(FAULT_COMP_SPS30, found, SPS30_I2C_ADDR);
   if (!found) APP_LOG(TS_OFF, VLEVEL_M, "SPS30 not found\r\n");
@@ -274,6 +281,7 @@ int32_t EnvSensors_StartPreMeasurement(uint8_t sensor_flags)
      * measurement: skipping the start leaves the sensor idle, and reading an
      * idle SPS30 yields CRC-valid zeroes that pass as a measurement. The start
      * command is a real command and is the verdict on sensor health. */
+    EnvSensors_Sps30PowerUp();
     (void)SPS30_WakeUp();
     return SPS30_StartMeasurement();
   }
@@ -301,11 +309,44 @@ static void note_result(uint8_t comp, bool ok)
 /* USER CODE END PrFD */
 
 
+void EnvSensors_Sps30PowerUp(void)
+{
+  if (PowerRail_IsOn(POWER_RAIL_5V)) return;
+  PowerRail_5V_Activate();
+  HAL_Delay(POWER_RAIL_SPS30_BOOT_MS);
+  (void)SPS30_Init();
+}
+
+int32_t EnvSensors_StopSps30(void)
+{
+  if (!PowerRail_IsOn(POWER_RAIL_5V)) return 0;
+  int32_t status = SPS30_StopMeasurement();
+  if (SPS30_Sleep() != SPS30_STATUS_OK) status = -1;
+  if (status != 0)
+  {
+    APP_LOG(TS_ON, VLEVEL_M, "SPS30 did not stop, +5 V rail off\r\n");
+    PowerRail_5V_Deactivate();
+  }
+  return status;
+}
+
 int32_t EnvSensors_Sleep(void)
 {
   /* ADD YOUR SENSOR (sleep): put your part to sleep here as well. */
-  int32_t status = SPS30_StopMeasurement();
-  if (SPS30_Sleep() != SPS30_STATUS_OK) status = -1;
+  int32_t status = 0;
+  /* The +5 V rail feeds only the SPS30. Unpowered is its lowest state and
+   * the only reliable one: a sleeping SPS30 has its I2C interface off and
+   * NACKs Stop and Sleep (datasheet 6.3.6), and one that does not answer may
+   * keep its fan running at about 85 mA. Stop it cleanly when it listens,
+   * then cut the rail either way, as Standby does; EnvSensors_Init powers it
+   * again. The bus works with the SPS30 unpowered (Standby wake-up reads the
+   * gauge that way). */
+  if (PowerRail_IsOn(POWER_RAIL_5V))
+  {
+    (void)SPS30_StopMeasurement();
+    (void)SPS30_Sleep();
+    PowerRail_5V_Deactivate();
+  }
   if (SCD41_ENABLED && SCD41_Sleep() != SCD41_STATUS_OK) status = -1;
   return status;
 }

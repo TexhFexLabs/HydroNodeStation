@@ -41,10 +41,9 @@ with tempfile.TemporaryDirectory(prefix='hydronode-tests-') as temp:
     compile_run(tmp, 'settings', [ROOT/'tests/test_device_settings.c', ROOT/'Core/Src/device_settings.c',
                                   ROOT/'Core/Src/power_policy.c'])
     # Same rule table as the backend (tests/vectors, Power-Sync §5): 1S LiPo rows only. The station
-    # accepts 2800 to 4200 mV for every chemistry, so rows above 4100 mV (LiPo cell range) are left out.
+    # accepts 2800 to 4100 mV (the backend's LiPo cell range, firmware 2.2.2), so every 1S LiPo row applies.
     rules = json.loads((ROOT/'tests/vectors/threshold-rules-vectors.json').read_text())['cases']
-    rows = [c for c in rules if c['cells'] == 1 and c['chemistry'] in (None, 'LIPO')
-            and max(c['save'], c['recovery'], c['standby'], c['resume']) <= 4100]
+    rows = [c for c in rules if c['cells'] == 1 and c['chemistry'] in (None, 'LIPO')]
     (tmp/'rules.c').write_text('#include "power_policy.h"\n#include <assert.h>\n#include <stdio.h>\nint main(void) {\n' +
         ''.join(f"    assert(PowerPolicy_Validate(&(power_thresholds_t){{{c['save']},{c['recovery']},{c['standby']},{c['resume']}}}) == {int(not c['expected'])}); /* {c['name']} */\n" for c in rows) +
         f'    puts("Power rules: {len(rows)} rows of the shared backend table passed");\n}}\n')
@@ -74,6 +73,7 @@ with tempfile.TemporaryDirectory(prefix='hydronode-tests-') as temp:
     compile_run(tmp, 'svec', [tmp/'svec.c', ROOT/'Core/Src/device_settings.c', ROOT/'Core/Src/power_policy.c'])
     compile_run(tmp, 'faults', [ROOT/'tests/test_fault_report.c', ROOT/'Core/Src/fault_report.c'])
     compile_run(tmp, 'linkcheck', [ROOT/'tests/test_link_check.c', ROOT/'Core/Src/link_check.c'])
+    compile_run(tmp, 'devnonce', [ROOT/'tests/test_devnonce.c', ROOT/'Core/Src/devnonce_guard.c'])
     gauge = function('Core/Src/max17048.c', 'static uint16_t max17048_soc_x100(uint16_t raw)') + '\n' + \
             function('Core/Src/max17048.c', 'static int16_t max17048_crate_x100(uint16_t raw)')
     (tmp/'gauge.c').write_text(r'''

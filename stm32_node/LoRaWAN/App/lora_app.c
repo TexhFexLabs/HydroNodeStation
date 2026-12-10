@@ -56,6 +56,7 @@
 #include "standby.h"
 #include "device_settings.h"
 #include "led.h"
+#include "devnonce_guard.h"
 /* USER CODE END Includes */
 
 /* External variables ---------------------------------------------------------*/
@@ -134,6 +135,7 @@ _Static_assert(NVM_CONFIG_OFFSET + sizeof(app_store_t) <= NVM_PAYLOAD_BYTES,
 #define SECURE_ELEMENT_CONTEXT_SIZE 0x2A0UL
 #define MODEM_CONTEXT_SIZE          0x10UL
 #define LORAWAN_CONTEXT_SIZE        0x28UL
+_Static_assert(LORAWAN_CONTEXT_SIZE == DEVNONCE_CTX_SIZE, "LBM LoRaWAN context is lr1_mac_nvm_context_t");
 
 /* USER CODE BEGIN PD */
 /**
@@ -253,6 +255,8 @@ static void CommitBlock(const payload_block_t *block);
 static void ProcessSensorEvents(void);
 static void ServicePower(void);
 static void ServiceJoin(void);
+static void EndJoinWindow(uint32_t now);
+static bool NonceReady(void);
 static void ReadBattery(void);
 static void StopSensorTimers(void);
 static void ReportPower(void);
@@ -260,7 +264,10 @@ static void UpdateBoardTemperature(void);
 static void BatteryLoadUntil(uint32_t seconds_from_now);
 static bool BatteryLoaded(void);
 static void ReportNvm(void);
+static void CheckLockout(void);
 static bool SendFaultFrame(void);
+static void DropWaitingUplink(void);
+static bool ExtraFits(void);
 static void processRxData(const uint8_t *payload, uint8_t size, const smtc_modem_dl_metadata_t *metadata);
 
 #if defined (LOW_POWER_DISABLE) && (LOW_POWER_DISABLE == 0)
@@ -555,10 +562,36 @@ static power_policy_t power_policy;
 static sensor_t battery_sample;
 static uint32_t battery_checked_at;
 static bool modem_started, credentials_ready, sensors_started, recovery_stopped;
-static uint32_t join_started_at, next_join_at, join_backoff_s = 300U;
+static uint32_t join_started_at, next_join_at;
 static bool join_attempt_active;
+/* Joins run in windows of at most JOIN_WINDOW_S or JOIN_WINDOW_ATTEMPTS
+ * failed JoinRequests, then pause with growing gaps up to 6 h (2.2.2). Every
+ * leave restarts LBM's own join duty cycle at 1/100, so the windows, not LBM,
+ * bound the joins: about 16 a day without a gateway instead of 230. */
+#define JOIN_WINDOW_S        300U
+#define JOIN_WINDOW_ATTEMPTS 4U
+static const uint16_t join_pause_min[] = {5U, 10U, 20U, 40U, 60U, 120U, 240U, 360U};
+static uint8_t join_pause_idx, join_window_fails;
+/* DevNonce reservation (devnonce_guard.h): a failed write stops the join. */
+static bool nonce_write_failed, nonce_exhausted;
+static uint16_t nonce_retry_s = 60U;   /* doubles per failed write, up to 1 h: each try erases a page */
 static uint32_t tx_queued_at;
 static bool tx_pending;
+/* LBM holds one user uplink and replaces a waiting one on the next request,
+ * still answering OK (SF12: a 50-byte frame blocks the band for about 250 s,
+ * longer than the 180-s round). So nothing is booked at the request: the
+ * block (counters, solar), fault entries and the settings report count as
+ * sent at TXDONE, and no request is made while one waits (2.2.2). */
+typedef enum { UPLINK_NONE, UPLINK_REGULAR, UPLINK_FAULTS, UPLINK_SETTINGS } uplink_kind_t;
+static uplink_kind_t uplink_waiting;
+static payload_block_t block_waiting;
+static solar_acc_t solar_waiting;
+/* An extra frame (fPort 99, fPort 6) is only requested when the band is free
+ * again well before the next round; after EXTRA_DEFER_MAX deferrals it goes
+ * anyway and the round after it may be skipped. */
+#define EXTRA_MARGIN_S   30U
+#define EXTRA_DEFER_MAX  3U
+static uint8_t extra_deferred;
 static uint8_t failed_uplinks;
 static bool shutdown_pending;
 static uint32_t next_measurement_at;
@@ -577,6 +610,9 @@ static uint8_t install_uplinks, install_checks;
 static bool led_start_phase = true;
 /* Power mode the current round's pre-measurements were planned with. */
 static power_mode_t planned_mode;
+/* The SPS30 started measuring for this round. Without it a read returns the
+ * CRC-valid zeroes of an idle sensor, which would go out as clean air. */
+static bool sps_started;
 /* The SPS30 fan pulls a cold cell 150 to 280 mV down. Battery readings
  * until battery_load_until neither feed the power policy nor the payload;
  * gauge charge-rate samples wait GAUGE_SETTLE_S longer (the gauge converts
@@ -585,6 +621,9 @@ static power_mode_t planned_mode;
 #define BATTERY_SETTLE_S     2U
 #define GAUGE_SETTLE_S     180U
 static uint32_t battery_load_until, gauge_settle_until;
+/* Lockout count (PowerPolicy_LockoutAdd): last tick while in RECOVERY. */
+static uint32_t lockout_tick_at;
+static bool lockout_ticking;
 /* Board temperature: filtered, feeds the gauge and the charge inhibit. */
 static board_temp_t board_temp;
 static bool board_temp_read_ok;
@@ -847,15 +886,15 @@ static void UpdateBoardTemperature(void)
 }
 
 /* Supply states on fPort 99: SAVE 0x0320, RECOVERY 0x0321, MINIMAL 0x0322 and
- * three invalid readings 0x0323, each on entry and on exit, with the battery
- * voltage. */
+ * voltage unknown 0x0323 (3 invalid readings over 3 minutes), each on entry
+ * and on exit, with the battery voltage. */
 static void ReportPower(void)
 {
   uint16_t mv = (battery_sample.valid & SENSOR_VALID_BATTERY) ? battery_sample.battery_voltage : 0xFFFFU;
   Fault_SetState(FAULT_CODE(FAULT_CAT_SUPPLY, FAULT_SUPPLY_SAVE), power_policy.mode == POWER_SAVE, mv);
   Fault_SetState(FAULT_CODE(FAULT_CAT_SUPPLY, FAULT_SUPPLY_RECOVERY), power_policy.mode == POWER_RECOVERY, mv);
   Fault_SetState(FAULT_CODE(FAULT_CAT_SUPPLY, FAULT_SUPPLY_MINIMAL), power_policy.mode == POWER_MINIMAL, mv);
-  Fault_SetState(FAULT_CODE(FAULT_CAT_SUPPLY, FAULT_SUPPLY_INVALID), power_policy.failures >= 3U, mv);
+  Fault_SetState(FAULT_CODE(FAULT_CAT_SUPPLY, FAULT_SUPPLY_INVALID), power_policy.unknown, mv);
 }
 
 static void ReportNvm(void)
@@ -870,12 +909,19 @@ static void ReportNvm(void)
 static bool SendFaultFrame(void)
 {
   uint8_t frame[FAULT_FRAME_MAX_LEN];
+  if (tx_pending) return false;
   uint8_t n = Fault_BuildFrame(frame);
   if (n == 0U) return false;
-  /* Unconfirmed; rejected (duty cycle) means the entries wait a round. */
+  /* Unconfirmed; rejected (duty cycle) means the entries wait a round. The
+   * entries leave the queue at TXDONE, not here. */
   if (smtc_modem_request_uplink(STACK_ID, TX_PORT_FAULTS, false, frame, n) != SMTC_MODEM_RC_OK)
+  {
+    Fault_FrameNotSent();
     return false;
-  Fault_FrameAccepted();
+  }
+  tx_pending = true;
+  tx_queued_at = SysTimeGetMcuTime().Seconds;
+  uplink_waiting = UPLINK_FAULTS;
   return true;
 }
 
@@ -884,7 +930,7 @@ static bool SendFaultFrame(void)
  * modem took it. */
 static bool SendSettingsReport(void)
 {
-  if (power_policy.mode == POWER_RECOVERY) return false;
+  if (power_policy.mode == POWER_RECOVERY || tx_pending) return false;
   settings_report_info_t info = {
     .fw_major = APP_VERSION_MAIN,
     .fw_minor = APP_VERSION_SUB1,
@@ -898,8 +944,36 @@ static bool SendSettingsReport(void)
   DeviceSettings_BuildReport(&settings, &info, report);
   if (smtc_modem_request_uplink(STACK_ID, SETTINGS_REPORT_PORT, false, report, sizeof report) != SMTC_MODEM_RC_OK)
     return false;
-  settings_report_due = false;
-  settings_reported_at = SysTimeGetMcuTime().Seconds;
+  /* Due until TXDONE says it left. */
+  tx_pending = true;
+  tx_queued_at = SysTimeGetMcuTime().Seconds;
+  uplink_waiting = UPLINK_SETTINGS;
+  return true;
+}
+
+/* A leave drops what the modem held: nothing of it was sent. */
+static void DropWaitingUplink(void)
+{
+  if (uplink_waiting == UPLINK_FAULTS) Fault_FrameNotSent();
+  uplink_waiting = UPLINK_NONE;
+  tx_pending = false;
+}
+
+/* Room for an extra frame before the next round: the band must be free again
+ * twice over (the extra is at most as long as the frame that just left). */
+static bool ExtraFits(void)
+{
+  int32_t dc_ms = 0;
+  if (smtc_modem_get_duty_cycle_status(STACK_ID, &dc_ms) != SMTC_MODEM_RC_OK) dc_ms = 0;
+  uint32_t wait_s = dc_ms < 0 ? (uint32_t)(-(dc_ms + 1)) / 1000U + 1U : 0U;
+  int32_t left = (int32_t)(next_measurement_at - SysTimeGetMcuTime().Seconds);
+  if (left > 0 && 2U * wait_s + EXTRA_MARGIN_S < (uint32_t)left)
+  {
+    extra_deferred = 0U;
+    return true;
+  }
+  if (extra_deferred < EXTRA_DEFER_MAX) { extra_deferred++; return false; }
+  extra_deferred = 0U;
   return true;
 }
 
@@ -919,6 +993,7 @@ static void ServicePower(void)
 {
   bool checked = (uint32_t)(SysTimeGetMcuTime().Seconds - battery_checked_at) >= POWER_CHECK_S;
   if (checked) ReadBattery();
+  if (checked || power_policy.mode != POWER_RECOVERY) CheckLockout();
   if (power_policy.mode == POWER_RECOVERY)
   {
     if (!recovery_stopped)
@@ -929,7 +1004,7 @@ static void ServicePower(void)
         (void)smtc_modem_leave_network(STACK_ID);
         (void)smtc_modem_alarm_clear_timer();
       }
-      tx_pending = false;
+      DropWaitingUplink();
       join_attempt_active = false;
       next_join_at = SysTimeGetMcuTime().Seconds;
       tx_counter = 0U;
@@ -952,6 +1027,45 @@ static void ServicePower(void)
   else recovery_stopped = false;
 }
 
+/* Thresholds that keep a healthy cell in RECOVERY/Standby (a valid but
+ * unlucky downlink 14, or one from before the 4100-mV limit): after
+ * POWER_LOCKOUT_S at or above the factory resume threshold the station
+ * returns to the factory thresholds, saves them, reports 0x0547 and the
+ * settings. The Standby wake-ups count too (standby.c). */
+static void CheckLockout(void)
+{
+  const power_thresholds_t factory = POWER_DEFAULT_THRESHOLDS;
+  uint32_t now = SysTimeGetMcuTime().Seconds;
+  bool own = memcmp(&settings.th, &factory, sizeof factory) != 0;
+  if (power_policy.mode != POWER_RECOVERY || !own)
+  {
+    lockout_ticking = false;
+    if (Standby_LockoutWord() != 0U) Standby_SetLockoutWord(0U);
+    return;
+  }
+  uint32_t elapsed = lockout_ticking ? now - lockout_tick_at : 0U;
+  lockout_tick_at = now;
+  lockout_ticking = true;
+  uint32_t word = PowerPolicy_LockoutAdd(Standby_LockoutWord(), battery_sample.battery_voltage,
+                                         (battery_sample.valid & SENSOR_VALID_BATTERY) != 0U, elapsed);
+  Standby_SetLockoutWord(word);
+  uint32_t seconds = PowerPolicy_LockoutSeconds(word);
+  if (seconds < POWER_LOCKOUT_S) return;
+  device_settings_t next = settings;
+  next.th = factory;
+  /* Applied also when the save fails: a reset would bring the lockout back,
+   * and then the count starts again. */
+  if (!Settings_Save(&next)) Runtime_NoteNvmError(Nvm_LastError());
+  settings = next;
+  PowerPolicy_SetThresholds(&power_policy, &settings.th);
+  power_policy.standby = false;
+  Fault_Event(FAULT_CODE(FAULT_CAT_SYSTEM, FAULT_SYS_FACTORY_THRESHOLDS), (uint16_t)(seconds / 3600U));
+  settings_report_due = true;
+  Standby_SetLockoutWord(0U);
+  lockout_ticking = false;
+  APP_LOG(TS_ON, VLEVEL_M, "Lockout: factory thresholds restored after %u h\r\n", (unsigned)(seconds / 3600U));
+}
+
 static void ServiceJoin(void)
 {
   if (!credentials_ready || power_policy.mode == POWER_RECOVERY) return;
@@ -964,9 +1078,9 @@ static void ServiceJoin(void)
     StopSensorTimers();
     (void)smtc_modem_alarm_clear_timer();
     (void)smtc_modem_leave_network(STACK_ID);
-    tx_pending = false;
+    DropWaitingUplink();
     join_attempt_active = false;
-    join_backoff_s = 300U;
+    join_pause_idx = 0U;
     next_join_at = now;
   }
   smtc_modem_status_mask_t status = 0;
@@ -974,29 +1088,75 @@ static void ServiceJoin(void)
   if (status & SMTC_MODEM_STATUS_JOINED)
   {
     join_attempt_active = false;
-    join_backoff_s = 300U;
+    join_pause_idx = 0U;
     return;
   }
   if (join_attempt_active)
   {
-    if ((uint32_t)(now - join_started_at) < 300U) return;
-    (void)smtc_modem_leave_network(STACK_ID);
-    join_attempt_active = false;
-    next_join_at = now + join_backoff_s;
-    Runtime_ExpectProgress(join_backoff_s + 600U);
-    if (join_backoff_s < 3600U) join_backoff_s *= 2U;
-    if (join_backoff_s > 3600U) join_backoff_s = 3600U;
+    if ((uint32_t)(now - join_started_at) >= JOIN_WINDOW_S) EndJoinWindow(now);
     return;
   }
   if ((int32_t)(now - next_join_at) < 0) return;
+  if (!NonceReady())
+  {
+    /* No flash write for the next nonce (battery, NVM): try again later.
+     * Exhausted nonces never come back; stay quiet but alive. */
+    uint32_t wait = nonce_exhausted ? 3600U : nonce_retry_s;
+    if (!nonce_exhausted && nonce_retry_s < 3600U) nonce_retry_s = (uint16_t)(nonce_retry_s * 2U > 3600U ? 3600U : nonce_retry_s * 2U);
+    next_join_at = now + wait;
+    Runtime_ExpectProgress(wait + 600U);
+    return;
+  }
   if (smtc_modem_join_network(STACK_ID) == SMTC_MODEM_RC_OK)
   {
     StartPhaseFlash(1U, 50U, false);
     join_attempt_active = true;
     join_started_at = now;
-    Runtime_ExpectProgress(600U);
+    join_window_fails = 0U;
+    Runtime_ExpectProgress(JOIN_WINDOW_S + 600U);
   }
   else next_join_at = now + 60U;
+}
+
+/* Leave, so LBM stops retrying, and pause: 5, 10, 20, 40, 60 min, 2, 4, 6 h. */
+static void EndJoinWindow(uint32_t now)
+{
+  (void)smtc_modem_leave_network(STACK_ID);
+  join_attempt_active = false;
+  uint32_t pause = (uint32_t)join_pause_min[join_pause_idx] * 60U;
+  if (join_pause_idx + 1U < sizeof join_pause_min / sizeof join_pause_min[0]) join_pause_idx++;
+  next_join_at = now + pause;
+  Runtime_ExpectProgress(pause + 600U);
+}
+
+/* True when flash covers the nonce of the next JoinRequest; writes a new
+ * block when it does not. An unreadable store keeps the documented fallback
+ * (join with what LBM has, reported as 0x0543); a failed write or the end of
+ * the 16-bit range stops the join. */
+static bool NonceReady(void)
+{
+  uint16_t current = lorawan_api_devnonce_get(STACK_ID);
+  if (current >= DEVNONCE_LAST)
+  {
+    if (!nonce_exhausted) Fault_Event(FAULT_CODE(FAULT_CAT_SYSTEM, FAULT_SYS_DEVNONCE), 0U);
+    nonce_exhausted = true;
+    return false;
+  }
+  uint8_t stored[DEVNONCE_CTX_SIZE];
+  if (!Nvm_Read(0U, stored, sizeof stored)) return true;
+  if (!DevNonce_Covered(stored, true, current) && DevNonce_CtxValid(stored))
+  {
+    DevNonce_Set(stored, DevNonce_Reserve(current));
+    if (!Nvm_Write(0U, stored, sizeof stored))
+    {
+      nonce_write_failed = true;
+      Runtime_NoteNvmError(Nvm_LastError());
+      return false;
+    }
+  }
+  nonce_write_failed = false;
+  nonce_retry_s = 60U;
+  return true;
 }
 
 static void ProcessSensorEvents(void)
@@ -1018,14 +1178,14 @@ static void ProcessSensorEvents(void)
   int32_t result = 0;
   if (pending & EVENT_SPS_STOP)
   {
-    result |= SPS30_StopMeasurement();
-    result |= SPS30_Sleep();
+    result |= EnvSensors_StopSps30();
     BatteryLoadUntil(BATTERY_SETTLE_S);
   }
   /* Do not start a stale premeasurement after its intended uplink. */
   if ((int32_t)(SysTimeGetMcuTime().Seconds - next_measurement_at) >= 0)
     pending &= EVENT_SPS_STOP;
-  if (!(battery_sample.valid & SENSOR_VALID_BATTERY)) return;
+  /* A reading that just failed is no low voltage: the mode decides. An
+   * unknown voltage for minutes means the SAVE plan, which has no PM. */
   if (SCD41_ENABLED && (pending & EVENT_SCD_START))
     result |= EnvSensors_StartPreMeasurement(SENSOR_FLAG_CO2);
   if (SCD41_ENABLED && (pending & EVENT_SCD_RESTART))
@@ -1035,7 +1195,9 @@ static void ProcessSensorEvents(void)
   {
     /* Until the uplink stops it, with a margin for a late round. */
     BatteryLoadUntil(SPS30_PRE_MEASUREMENT_TIME_MS / 1000U + SPS30_LOAD_MARGIN_S);
-    result |= EnvSensors_StartPreMeasurement(SENSOR_FLAG_SPS30);
+    int32_t sps = EnvSensors_StartPreMeasurement(SENSOR_FLAG_SPS30);
+    sps_started = sps == 0;
+    result |= sps;
   }
   if (result != 0)
     (void)I2C2_RecoverBus();
@@ -1109,6 +1271,22 @@ static void StoreContext(const modem_context_type_t type, uint32_t offset, const
    * so causes the nonce reuse it was meant to prevent, right in the JoinAccept
    * window. Count it and report it in the 0x12 diagnostic instead. */
   if (!ContextRange(type,offset,size,&address)) { Runtime_NoteNvmError(NVM_ERR_CONTEXT); return; }
+  if (type == CONTEXT_LORAWAN_STACK && offset == 0U && size == DEVNONCE_CTX_SIZE)
+  {
+    /* LBM stores its DevNonce after every JoinRequest. Flash keeps a block
+     * ahead instead and is written once per DEVNONCE_BLOCK joins. A failed
+     * write means the next nonce is not covered: the join window ends at the
+     * JOINFAIL that follows, before the next JoinRequest. */
+    uint8_t stored[DEVNONCE_CTX_SIZE], out[DEVNONCE_CTX_SIZE];
+    bool readable = Nvm_Read(address, stored, sizeof stored);
+    if (!DevNonce_Persist(stored, readable, buffer, out)) return;
+    if (!Nvm_Write(address, out, sizeof out))
+    {
+      nonce_write_failed = true;
+      Runtime_NoteNvmError(Nvm_LastError());
+    }
+    return;
+  }
   if (!Nvm_Write(address,buffer,size)) { Runtime_NoteNvmError(Nvm_LastError()); }
 }
 
@@ -1185,6 +1363,13 @@ static void EventCallback(void)
         // }
         /* USER CODE END EventCallback_1 */
         StartPhaseFlash(2U, 100U, false);
+        join_pause_idx = 0U;
+        {
+          /* Nonces running out: tell the backend while it still can listen. */
+          uint16_t nonce = lorawan_api_devnonce_get(STACK_ID);
+          if (nonce >= DEVNONCE_WARN)
+            Fault_Event(FAULT_CODE(FAULT_CAT_SYSTEM, FAULT_SYS_DEVNONCE), (uint16_t)(DEVNONCE_LAST - nonce));
+        }
         /* The backend learns the values after every join, behind the boot frame. */
         settings_report_due = true;
         /* Static node: let the network server drive the data rate. */
@@ -1200,32 +1385,56 @@ static void EventCallback(void)
         }
         if (CertMode == false)
         {
-          /* Send first periodical uplink */
+          /* Send first periodical uplink. It is round 1 of a new cycle: no
+           * pre-measurement ran for it (after a link-check rejoin the old
+           * count could plan CO2 or PM that was never started). */
+          tx_counter = 0U;
+          sps_started = false;
           SendTxData(LORAWAN_USER_APP_PORT);
         }
         break;
 
       case SMTC_MODEM_EVENT_TXDONE:
+      {
+        bool sent = current_event.event_data.txdone.status != SMTC_MODEM_EVENT_TXDONE_NOT_SENT;
+        uplink_kind_t done = uplink_waiting;
+        uplink_waiting = UPLINK_NONE;
         tx_pending = false;
-        if (current_event.event_data.txdone.status == SMTC_MODEM_EVENT_TXDONE_NOT_SENT)
+        if (!sent)
         {
           if (tx_not_sent != UINT16_MAX) tx_not_sent++;
           Fault_Count(FAULT_CODE(FAULT_CAT_RADIO, FAULT_RADIO_TX_FAILED));
         }
+        /* Book what left; what did not stays for the next frame. */
+        if (done == UPLINK_REGULAR && sent)
+        {
+          CommitBlock(&block_waiting);
+          fault_frame_due = true;
+        }
+        else if (done == UPLINK_FAULTS)
+        {
+          if (sent) Fault_FrameAccepted();
+          else Fault_FrameNotSent();
+        }
+        else if (done == UPLINK_SETTINGS && sent)
+        {
+          settings_report_due = false;
+          settings_reported_at = SysTimeGetMcuTime().Seconds;
+        }
         /* At most one extra uplink per TXDONE: the fault frame first, the
-         * settings report with the TXDONE that follows it. */
+         * settings report with the TXDONE that follows it; each only when
+         * it leaves the band free for the next round. */
         {
           bool sent_extra = false;
           if (fault_frame_due)
           {
             fault_frame_due = false;
             /* Urgent entries now, the rest at most hourly (fault_report.h). */
-            if (Fault_FrameDue()) sent_extra = SendFaultFrame();
+            if (Fault_FrameDue() && ExtraFits()) sent_extra = SendFaultFrame();
           }
           if ((uint32_t)(SysTimeGetMcuTime().Seconds - settings_reported_at) >= SETTINGS_REPORT_PERIOD_S)
             settings_report_due = true;
-          if (!sent_extra && settings_report_due &&
-              current_event.event_data.txdone.status != SMTC_MODEM_EVENT_TXDONE_NOT_SENT)
+          if (!sent_extra && settings_report_due && sent && ExtraFits())
             (void)SendSettingsReport();
         }
         if (install_check_due)
@@ -1259,6 +1468,7 @@ static void EventCallback(void)
         // }
         /* USER CODE END EventCallback_2 */
         break;
+      }
 
       case SMTC_MODEM_EVENT_DOWNDATA:
         APP_LOG(TS_OFF, VLEVEL_M,  "Event received: DOWNDATA\r\n");
@@ -1287,8 +1497,15 @@ static void EventCallback(void)
 
       case SMTC_MODEM_EVENT_JOINFAIL:
         APP_LOG(TS_OFF, VLEVEL_M,  "Event received: JOINFAIL\r\n");
-        /* LBM retries on its own: each failed attempt marks the next one. */
+        /* LBM retries on its own: each failed attempt marks the next one.
+         * The window ends after JOIN_WINDOW_ATTEMPTS, at once when the next
+         * nonce is not covered by flash or would wrap. */
         StartPhaseFlash(1U, 50U, false);
+        join_window_fails = (uint8_t)(join_window_fails + 1U + current_event.missed_events);
+        if (join_attempt_active &&
+            (join_window_fails >= JOIN_WINDOW_ATTEMPTS || nonce_write_failed ||
+             lorawan_api_devnonce_get(STACK_ID) >= DEVNONCE_LAST))
+          EndJoinWindow(SysTimeGetMcuTime().Seconds);
         smtc_modem_get_status(STACK_ID, &status_mask);
         /* USER CODE BEGIN EventCallback_4 */
         /* Check if the device has already joined a network */
@@ -1438,9 +1655,10 @@ static void BuildBlock(payload_block_t *block)
   PulseCounter_Read(&block->count1, &block->count2);
 }
 
+/* At TXDONE of the frame that carried the block: what came in meanwhile stays. */
 static void CommitBlock(const payload_block_t *block)
 {
-  Solar_Reset(&solar_acc);
+  Solar_Subtract(&solar_acc, &solar_waiting);
   PulseCounter_Commit(block->count1, block->count2);
 }
 
@@ -1456,12 +1674,9 @@ static void SendTxData(uint8_t port)
   ReadBattery();
   ServicePower();
   if (power_policy.mode == POWER_RECOVERY) return;
-  if (!(battery_sample.valid & SENSOR_VALID_BATTERY))
-  {
-    (void)smtc_modem_alarm_start_timer(POWER_CHECK_S);
-    Runtime_ExpectProgress(POWER_CHECK_S + 120U);
-    return;
-  }
+  /* An unreadable battery still sends (battery field missing): only a low
+   * voltage takes the station off the air, and the backend has to learn
+   * about the gauge (2.2.2). */
   ReportNvm();
   /* Installation rounds send port 2 only and leave the round counter alone,
    * so the normal cycle starts fresh afterwards. */
@@ -1484,12 +1699,15 @@ static void SendTxData(uint8_t port)
   uint8_t wanted = (uint8_t)(planned & PowerPolicy_Measurements(power_policy.mode, tx_counter));
   uint8_t sensor_flags = 0U;
   if (SCD41_ENABLED && (wanted & POWER_MEASURE_CO2)) { sensor_flags |= SENSOR_FLAG_CO2; }
-  if (wanted & POWER_MEASURE_PM) { sensor_flags |= SENSOR_FLAG_SPS30; }
+  /* PM only when the SPS30 really measured for this round (start skipped by
+   * the battery check or the mode, or refused): else the port is the one
+   * without PM, never zeroes. */
+  if ((wanted & POWER_MEASURE_PM) && sps_started) { sensor_flags |= SENSOR_FLAG_SPS30; }
+  sps_started = false;
   if (!installing && !PowerPolicy_MeasuresUv(power_policy.mode)) { sensor_flags |= SENSOR_FLAG_NO_UV; }
-  if ((planned & POWER_MEASURE_PM) && !(wanted & POWER_MEASURE_PM))
+  if ((planned & POWER_MEASURE_PM) && !(sensor_flags & SENSOR_FLAG_SPS30))
   {
-    (void)SPS30_StopMeasurement();
-    (void)SPS30_Sleep();
+    (void)EnvSensors_StopSps30();
     BatteryLoadUntil(BATTERY_SETTLE_S);
   }
 
@@ -1541,7 +1759,7 @@ static void SendTxData(uint8_t port)
     bool cleaning_triggered = false;
 
     if (((current_time_s - last_sps30_clean_timestamp) > (SPS30_FAN_CLEAN_INTERVAL_HOURS * 3600U)) &&
-        (sensor_data.battery_voltage > 4120))
+        (sensor_data.valid & SENSOR_VALID_BATTERY) && (sensor_data.battery_voltage > 4120))
     {
       APP_LOG(TS_OFF, VLEVEL_M, "Manual SPS30 fan cleaning (VBat=%u mV)\r\n", (unsigned)sensor_data.battery_voltage);
       if (SPS30_StartFanCleaning() == SPS30_STATUS_OK)
@@ -1558,11 +1776,8 @@ static void SendTxData(uint8_t port)
 
     if (!cleaning_triggered)
     {
-      if (SPS30_StopMeasurement() != SPS30_STATUS_OK || SPS30_Sleep() != SPS30_STATUS_OK)
-      {
-        (void)I2C2_RecoverBus();
-        (void)SPS30_Init();
-      }
+      /* A stuck SPS30 loses its rail here; the next start powers it again. */
+      if (EnvSensors_StopSps30() != 0) (void)I2C2_RecoverBus();
       BatteryLoadUntil(BATTERY_SETTLE_S);
     }
   }
@@ -1580,15 +1795,24 @@ static void SendTxData(uint8_t port)
   //   HAL_GPIO_WritePin(LED3_GPIO_Port, LED3_Pin, GPIO_PIN_RESET);
   // }
 
-  smtc_modem_return_code_t tx_status = smtc_modem_request_uplink(STACK_ID, uplink_port, false, AppDataBuffer, bufferSize);
-  if (tx_status == SMTC_MODEM_RC_OK)
+  /* A frame still waits for the band: this round is skipped, its counts and
+   * solar samples go with the next block. A request now would replace the
+   * waiting frame while LBM answers OK. */
+  smtc_modem_return_code_t tx_status = tx_pending ? SMTC_MODEM_RC_BUSY
+                                       : smtc_modem_request_uplink(STACK_ID, uplink_port, false, AppDataBuffer, bufferSize);
+  if (tx_pending)
   {
-    if (!tx_pending) tx_queued_at = SysTimeGetMcuTime().Seconds;
+    APP_LOG(TS_ON, VLEVEL_M, "Uplink still waiting in the modem, round skipped\r\n");
+  }
+  else if (tx_status == SMTC_MODEM_RC_OK)
+  {
+    tx_queued_at = SysTimeGetMcuTime().Seconds;
     tx_pending = true;
     failed_uplinks = 0U;
-    /* The modem took the block: the next one starts from here. */
-    CommitBlock(&block);
-    fault_frame_due = true;
+    /* Booked at TXDONE (CommitBlock). */
+    uplink_waiting = UPLINK_REGULAR;
+    block_waiting = block;
+    solar_waiting = solar_acc;
     if (installing)
     {
       Led_Flash(LED_1, 1U, 50U, 0U);
@@ -1638,6 +1862,7 @@ static void ScheduleNextRound(void)
   uint8_t next_counter = (uint8_t)((tx_counter % POWER_ROUNDS) + 1U);
   uint8_t next = installing ? 0U : PowerPolicy_Measurements(power_policy.mode, next_counter);
   planned_mode = power_policy.mode;
+  sps_started = false;
   UTIL_TIMER_Stop(&Scd41Timer);
   UTIL_TIMER_Stop(&Scd41RestartTimer);
   UTIL_TIMER_Stop(&Sps30Timer);
@@ -1699,6 +1924,7 @@ static void processRxData(const uint8_t *payload, uint8_t size, const smtc_modem
 
       APP_LOG(TS_ON, VLEVEL_M, "Message: Trigger SPS30 fan cleaning\r\n");
 
+      EnvSensors_Sps30PowerUp();
       if (SPS30_AcquireBus() != SPS30_STATUS_OK)
       {
         APP_LOG(TS_ON, VLEVEL_M, "SPS30 bus acquire failed\r\n");
@@ -1739,8 +1965,7 @@ static void processRxData(const uint8_t *payload, uint8_t size, const smtc_modem
 
       if ((cleaning_started == false) && (measurement_started == true))
       {
-        (void)SPS30_StopMeasurement();
-        (void)SPS30_Sleep();
+        (void)EnvSensors_StopSps30();
       }
 
       (void)SPS30_ReleaseBus();

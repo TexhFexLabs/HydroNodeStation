@@ -1,4 +1,4 @@
-/* HydroNodeStation decoder, firmware 2.2.1 (PCB 1.1).
+/* HydroNodeStation decoder, firmware 2.2.2 (PCB 1.1).
  * Every port has a fixed length. Ports 2 and 3 end in a 22-byte block
  * (solar, fuel gauge, board temperature, counters); port 4 is unchanged.
  * Firmware 1.x frames (port 2: 10 bytes, port 3: 12 bytes) still decode,
@@ -15,7 +15,7 @@ const PARTS = {1: "SHT45", 2: "BMP390", 3: "LTR390", 4: "SCD41", 5: "SPS30", 6: 
   7: "INA226", 8: "Solar ADC", 9: "Board temperature sensor", 16: "I2C bus"};
 const EVENTS = {0x0320: "Power save mode", 0x0321: "Recovery mode, radio off",
   0x0322: "Minimal mode, temperature, humidity and pressure only",
-  0x0323: "Battery reading invalid", 0x0430: "Rejoined after the link check",
+  0x0323: "Battery voltage unknown", 0x0430: "Rejoined after the link check",
   0x0431: "Uplink not sent", 0x0432: "Uplink request rejected", 0x0540: "Restart",
   0x0541: "Firmware version", 0x0542: "LSE crystal started late", 0x0543: "NVM error",
   0x0544: "Option byte IWDG_STDBY not set, no Standby", 0x054f: "Fault queue overflow"};
@@ -48,6 +48,12 @@ function faultEntry(code, detail) {
   } else if (base === 0x0545) {
     entry.text = "Status report, " + detail + " open " + (detail === 1 ? "problem follows" : "problems follow");
     entry.open_states = detail;
+  } else if (base === 0x0546) {
+    entry.text = detail === 0 ? "DevNonces used up, joins stopped" : "DevNonces running out, " + detail + " left";
+    entry.nonces_left = detail;
+  } else if (base === 0x0547) {
+    entry.text = "Factory battery thresholds restored after " + detail + " h off the air with a charged cell";
+    entry.hours = detail;
   } else if (base === 0x0614) {
     entry.text = "Device settings " + (SETTINGS_RESULTS[detail] || "result " + detail);
   } else if (category === 6) {

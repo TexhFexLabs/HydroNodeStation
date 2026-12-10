@@ -150,6 +150,8 @@ bool Fault_IsUrgent(uint16_t code)
            base == FAULT_CODE(FAULT_CAT_SYSTEM, FAULT_SYS_LSE_RETRY) ||
            base == FAULT_CODE(FAULT_CAT_SYSTEM, FAULT_SYS_NO_IWDG_STDBY) ||
            base == FAULT_CODE(FAULT_CAT_SYSTEM, FAULT_SYS_STATUS) ||
+           base == FAULT_CODE(FAULT_CAT_SYSTEM, FAULT_SYS_DEVNONCE) ||
+           base == FAULT_CODE(FAULT_CAT_SYSTEM, FAULT_SYS_FACTORY_THRESHOLDS) ||
            base == FAULT_CODE(FAULT_CAT_RADIO, FAULT_RADIO_REJOIN);
 }
 
@@ -246,6 +248,12 @@ void Fault_FrameAccepted(void)
     frame_has_marker = false;
     frame_sent = true;
     last_frame = now;
+}
+
+void Fault_FrameNotSent(void)
+{
+    frame_entries = 0U;
+    frame_has_marker = false;
 }
 
 uint8_t Fault_Pending(void)
