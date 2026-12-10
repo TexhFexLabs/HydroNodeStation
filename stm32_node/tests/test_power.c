@@ -52,6 +52,57 @@ int main(void)
     PowerPolicy_Update(&p,3480,true,1); PowerPolicy_Update(&p,3480,true,2); assert(p.mode==POWER_SAVE);
     PowerPolicy_Update(&p,3200,true,3); assert(p.mode==POWER_SAVE);
     PowerPolicy_Update(&p,3480,true,4); assert(p.mode==POWER_SAVE);
+    /* Charge tiers (2.2.1): defaults save 25 %, minimal 10 %, two gauge
+     * readings in a row, out at level + 5, stricter of voltage and charge. */
+    PowerPolicy_Init(&p,&DEF,3800,true);
+    assert(p.soc.save==25U && p.soc.minimal==10U && p.tier==POWER_TIER_NONE);
+    PowerPolicy_GaugeReading(&p,2500); PowerPolicy_Update(&p,3800,true,1); assert(p.mode==POWER_NORMAL);
+    PowerPolicy_GaugeReading(&p,2490); PowerPolicy_Update(&p,3800,true,2); assert(p.mode==POWER_SAVE);
+    PowerPolicy_GaugeReading(&p,2990); PowerPolicy_Update(&p,3800,true,3); assert(p.mode==POWER_SAVE);
+    PowerPolicy_GaugeReading(&p,1000); PowerPolicy_Update(&p,3720,true,4); assert(p.mode==POWER_SAVE);
+    PowerPolicy_GaugeReading(&p,900);  PowerPolicy_Update(&p,3720,true,5); assert(p.mode==POWER_MINIMAL);
+    PowerPolicy_GaugeReading(&p,1499); PowerPolicy_Update(&p,3720,true,6); assert(p.mode==POWER_MINIMAL);
+    PowerPolicy_GaugeReading(&p,1500); PowerPolicy_Update(&p,3720,true,7); assert(p.mode==POWER_SAVE);   /* steps down */
+    PowerPolicy_GaugeReading(&p,3000); PowerPolicy_Update(&p,3720,true,8); assert(p.mode==POWER_NORMAL);
+    /* A charge dip of one reading changes nothing. */
+    PowerPolicy_GaugeReading(&p,800);  PowerPolicy_Update(&p,3720,true,9); assert(p.mode==POWER_NORMAL);
+    PowerPolicy_GaugeReading(&p,3000); PowerPolicy_Update(&p,3720,true,10); assert(p.mode==POWER_NORMAL);
+    /* Voltage still decides alone: SAVE from the voltage while the charge is fine. */
+    PowerPolicy_Update(&p,3450,true,11); PowerPolicy_Update(&p,3450,true,12); assert(p.mode==POWER_SAVE);
+    PowerPolicy_Update(&p,3650,true,13); assert(p.mode==POWER_NORMAL);
+    /* MINIMAL beats a voltage SAVE, RECOVERY beats everything. */
+    PowerPolicy_GaugeReading(&p,500); PowerPolicy_GaugeReading(&p,500);
+    PowerPolicy_Update(&p,3450,true,14); PowerPolicy_Update(&p,3450,true,15); assert(p.mode==POWER_MINIMAL);
+    PowerPolicy_Update(&p,3250,true,16); PowerPolicy_Update(&p,3250,true,17); assert(p.mode==POWER_RECOVERY);
+    /* Back from RECOVERY: the charge tier still holds. */
+    PowerPolicy_Update(&p,3700,true,20); PowerPolicy_Update(&p,3700,true,80); assert(p.mode==POWER_MINIMAL);
+    /* A dead gauge: the tier holds for two readings, then the voltage decides. */
+    PowerPolicy_GaugeReading(&p,POWER_SOC_UNKNOWN); PowerPolicy_Update(&p,3700,true,81); assert(p.mode==POWER_MINIMAL);
+    PowerPolicy_GaugeReading(&p,POWER_SOC_UNKNOWN); PowerPolicy_Update(&p,3700,true,82); assert(p.mode==POWER_MINIMAL);
+    PowerPolicy_GaugeReading(&p,POWER_SOC_UNKNOWN); PowerPolicy_Update(&p,3700,true,83); assert(p.mode==POWER_NORMAL);
+    /* Tiers off: only the voltage. Only minimal on: no SAVE from the charge. */
+    PowerPolicy_Init(&p,&DEF,3800,true);
+    PowerPolicy_SetSoc(&p,&(power_soc_t){0,0});
+    PowerPolicy_GaugeReading(&p,100); PowerPolicy_GaugeReading(&p,100);
+    PowerPolicy_Update(&p,3800,true,1); assert(p.mode==POWER_NORMAL);
+    PowerPolicy_SetSoc(&p,&(power_soc_t){0,10});
+    PowerPolicy_GaugeReading(&p,2000); PowerPolicy_GaugeReading(&p,2000);
+    PowerPolicy_Update(&p,3800,true,2); assert(p.mode==POWER_NORMAL);
+    PowerPolicy_GaugeReading(&p,1000); PowerPolicy_GaugeReading(&p,1000);
+    PowerPolicy_Update(&p,3800,true,3); assert(p.mode==POWER_MINIMAL);
+    PowerPolicy_GaugeReading(&p,1500); PowerPolicy_Update(&p,3800,true,4); assert(p.mode==POWER_NORMAL);
+    /* Charge tier rules. */
+    assert(PowerPolicy_ValidateSoc(&(power_soc_t){25,10}) && PowerPolicy_ValidateSoc(&(power_soc_t){0,0}));
+    assert(PowerPolicy_ValidateSoc(&(power_soc_t){15,10}) && !PowerPolicy_ValidateSoc(&(power_soc_t){14,10}));
+    assert(PowerPolicy_ValidateSoc(&(power_soc_t){80,0}) && !PowerPolicy_ValidateSoc(&(power_soc_t){81,0}));
+    assert(PowerPolicy_ValidateSoc(&(power_soc_t){0,5}) && !PowerPolicy_ValidateSoc(&(power_soc_t){0,4}));
+    /* MINIMAL: no CO2/PM/UV, 15 min or the longer base interval. */
+    for(uint8_t r=1;r<=POWER_ROUNDS;r++) assert(PowerPolicy_Measurements(POWER_MINIMAL,r)==0);
+    assert(PowerPolicy_Interval(POWER_MINIMAL,180)==900 && PowerPolicy_Interval(POWER_MINIMAL,1800)==1800);
+    assert(!PowerPolicy_MeasuresUv(POWER_MINIMAL) && PowerPolicy_MeasuresUv(POWER_SAVE) &&
+           PowerPolicy_MeasuresUv(POWER_NORMAL) && !PowerPolicy_MeasuresUv(POWER_RECOVERY));
+    assert(POWER_MINIMAL==4 && POWER_RECOVERY==2);
+    puts("Power: charge tiers SAVE 25 %/MINIMAL 10 %, hysteresis, dips, voltage backstop, dead gauge, rules and MINIMAL plan passed");
     /* Measurement plan per mode over one 10-round cycle. */
     unsigned co2=0, pm=0;
     for(uint8_t r=1;r<=POWER_ROUNDS;r++){uint8_t m=PowerPolicy_Measurements(POWER_NORMAL,r);co2+=!!(m&POWER_MEASURE_CO2);pm+=!!(m&POWER_MEASURE_PM);}

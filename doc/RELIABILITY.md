@@ -24,7 +24,8 @@ The reproducible outage is in the STM32 LoRaWAN port: `SysTimeToMs(SysTimeGet())
 Defaults are conservative starting values for a 1S LiPo, configurable in `Core/Inc/power_policy.h`. Validate against the actual cell and load behavior.
 
 - Normal: default 180-second uplinks, CO2 every fifth and PM every tenth uplink.
-- Below 3500 mV on two valid readings in a row: SAVE doubles the interval. Return to NORMAL at 3650 mV.
+- Below 3500 mV on two valid readings in a row, or a gauge charge at or below 25 % twice in a row: SAVE doubles the interval and drops PM. Return to NORMAL at 3650 mV and 30 %.
+- Gauge charge at or below 10 % twice in a row: MINIMAL, temperature, humidity, pressure and the solar/gauge block every 15 minutes (or the longer base interval), no CO2, PM or UV. Leaves at 15 %. Both charge tiers are settings (downlink `14`, 0 = off).
 - Below 3300 mV on two valid readings in a row, or after three failed voltage reads: RECOVERY cancels sensor timers and radio activity. Check the battery every 60 seconds; wake briefly every at most 8 seconds for watchdog supervision.
 - Recovery exit: at least 3600 mV on checks spanning 60 seconds. Below this threshold or on a failed reading, restart the stability interval. Sensor setup and join then resume automatically.
 - A boot with insufficient/unknown voltage starts in RECOVERY. A healthy boot does not need the recovery delay.

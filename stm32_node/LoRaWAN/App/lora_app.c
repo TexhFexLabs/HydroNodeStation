@@ -699,6 +699,7 @@ void LoRaWAN_Init(void)
   (void)EnvSensors_Read(&battery_sample, SENSOR_FLAG_ONLY_BATTERY);
   PowerPolicy_Init(&power_policy, &settings.th, battery_sample.battery_voltage,
                    (battery_sample.valid & SENSOR_VALID_BATTERY) != 0U);
+  PowerPolicy_SetSoc(&power_policy, &settings.soc);
   planned_mode = power_policy.mode;
   battery_checked_at = SysTimeGetMcuTime().Seconds;
   ReportPower();
@@ -800,6 +801,11 @@ static void ReadBattery(void)
     return;
   }
   battery_sample = sample;
+  /* Charge for the tiers, read idle like the voltage. */
+  MAX17048_Gauge_t gauge;
+  (void)MAX17048_ReadGauge(&gauge);
+  PowerPolicy_GaugeReading(&power_policy, gauge.soc_x100 == MAX17048_SOC_INVALID ? POWER_SOC_UNKNOWN
+                                                                                 : gauge.soc_x100);
   PowerPolicy_Update(&power_policy, battery_sample.battery_voltage,
                      (battery_sample.valid & SENSOR_VALID_BATTERY) != 0U,
                      battery_checked_at);
@@ -840,13 +846,15 @@ static void UpdateBoardTemperature(void)
   }
 }
 
-/* Supply states on fPort 99: SAVE 0x0320, RECOVERY 0x0321 and three invalid
- * readings 0x0323, each on entry and on exit, with the battery voltage. */
+/* Supply states on fPort 99: SAVE 0x0320, RECOVERY 0x0321, MINIMAL 0x0322 and
+ * three invalid readings 0x0323, each on entry and on exit, with the battery
+ * voltage. */
 static void ReportPower(void)
 {
   uint16_t mv = (battery_sample.valid & SENSOR_VALID_BATTERY) ? battery_sample.battery_voltage : 0xFFFFU;
   Fault_SetState(FAULT_CODE(FAULT_CAT_SUPPLY, FAULT_SUPPLY_SAVE), power_policy.mode == POWER_SAVE, mv);
   Fault_SetState(FAULT_CODE(FAULT_CAT_SUPPLY, FAULT_SUPPLY_RECOVERY), power_policy.mode == POWER_RECOVERY, mv);
+  Fault_SetState(FAULT_CODE(FAULT_CAT_SUPPLY, FAULT_SUPPLY_MINIMAL), power_policy.mode == POWER_MINIMAL, mv);
   Fault_SetState(FAULT_CODE(FAULT_CAT_SUPPLY, FAULT_SUPPLY_INVALID), power_policy.failures >= 3U, mv);
 }
 
@@ -1477,6 +1485,7 @@ static void SendTxData(uint8_t port)
   uint8_t sensor_flags = 0U;
   if (SCD41_ENABLED && (wanted & POWER_MEASURE_CO2)) { sensor_flags |= SENSOR_FLAG_CO2; }
   if (wanted & POWER_MEASURE_PM) { sensor_flags |= SENSOR_FLAG_SPS30; }
+  if (!installing && !PowerPolicy_MeasuresUv(power_policy.mode)) { sensor_flags |= SENSOR_FLAG_NO_UV; }
   if ((planned & POWER_MEASURE_PM) && !(wanted & POWER_MEASURE_PM))
   {
     (void)SPS30_StopMeasurement();
@@ -1775,7 +1784,8 @@ static void processRxData(const uint8_t *payload, uint8_t size, const smtc_modem
     }
     case SETTINGS_CMD:
     {
-      device_settings_t next;
+      /* A 12-byte command keeps the charge tiers the station runs. */
+      device_settings_t next = settings;
       if (!DeviceSettings_ParseDownlink(payload, size, &next))
       {
         APP_LOG(TS_ON, VLEVEL_M, "SETTINGS: invalid (size=%u), nothing changed\r\n", (unsigned)size);
@@ -1789,9 +1799,10 @@ static void processRxData(const uint8_t *payload, uint8_t size, const smtc_modem
       else
       {
         Settings_Apply(&next);
-        APP_LOG(TS_ON, VLEVEL_M, "SETTINGS: revision %u, interval %u s, save %u, recovery %u, standby %u, resume %u mV\r\n",
+        APP_LOG(TS_ON, VLEVEL_M, "SETTINGS: revision %u, interval %u s, save %u, recovery %u, standby %u, resume %u mV, save %u %%, minimal %u %%\r\n",
                 (unsigned)next.revision, (unsigned)next.interval_s, (unsigned)next.th.save,
-                (unsigned)next.th.recovery, (unsigned)next.th.standby, (unsigned)next.th.resume);
+                (unsigned)next.th.recovery, (unsigned)next.th.standby, (unsigned)next.th.resume,
+                (unsigned)next.soc.save, (unsigned)next.soc.minimal);
       }
       break;
     }
@@ -1980,6 +1991,7 @@ static void Settings_Apply(const device_settings_t *next)
   settings_from_nvm = true;
   tx_dutycycle_s = settings.interval_s;
   PowerPolicy_SetThresholds(&power_policy, &settings.th);
+  PowerPolicy_SetSoc(&power_policy, &settings.soc);
   if (EventType == TX_ON_TIMER) ScheduleNextRound();
 }
 
