@@ -144,7 +144,7 @@ The station takes 12 or 14 bytes. The 12-byte form keeps the charge tiers it run
 
 Example: `14 07 0258 0D7A 0CB2 0C1C 0DDE` sets revision 7, 600 s, Save 3450, Recovery 3250, Standby 3100 and Resume 3550 mV. A wrong length, revision 0 or a value outside the rules answers `0x0614` with result 1 and changes nothing. Otherwise the station stores everything in one flash write, uses the interval from now and the thresholds from the next battery check, and answers result 0 (or 3 when the flash write failed). In every case the settings report on fPort 6 follows, so the backend sees the values in effect. The HydroNode backend sends `14` through its downlink integration (Profile, LoRaWAN).
 
-The values live in the NVM config area next to the 2.0 interval record (one 16-byte record: version, revision, interval, four thresholds, two charge tiers, CRC-16; version 2 since 2.2.1). A station updated from 2.0 starts with the default thresholds and its stored interval; one updated from 2.1 keeps its values and gets the default tiers. A broken record means defaults and `0x0543` with detail 11.
+The values live in the NVM config area next to the 2.0 interval record (one 16-byte record: version, revision, interval, four thresholds, two charge tiers, CRC-16; version 2 since 2.2.1). A station updated from 2.0 starts with the default thresholds and its stored interval; one updated from 2.1 keeps its values and gets the default tiers. A broken record means defaults and `0x0543` with detail 11. A record from 2.2.1 or older with a threshold above 4100 mV is refused the same way on the update to 2.2.2: the station keeps its interval (from the 2.0 record) and starts with the default thresholds and tiers.
 
 ## Payloads
 

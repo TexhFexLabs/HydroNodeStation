@@ -24,7 +24,7 @@ The exit code is 1 when a scenario has findings. A finding is printed as
 `app_lorawan.c`, `sys_sensors.c`, `runtime_health.c`, `standby.c`,
 `power_policy.c`, `device_settings.c`, `fault_report.c`, `link_check.c`,
 `solar.c`, `payload.c`, `pulse_counter.c` (counters built in), `board_temp.c`,
-`nvm_store.c` and `Utilities/timer/stm32_timer.c`. No firmware file is modified.
+`nvm_store.c`, `devnonce_guard.c` and `Utilities/timer/stm32_timer.c`. No firmware file is modified.
 
 `fw_glue.c` repeats the call order of `main()` (the real one needs the clock
 tree). Every boot is its own process forked from a parent that never runs
