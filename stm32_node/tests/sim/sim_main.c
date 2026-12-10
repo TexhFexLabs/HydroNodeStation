@@ -326,7 +326,11 @@ void sim_network_uplink(uint8_t port, const uint8_t *b, uint8_t len, uint64_t t)
     {
         uint64_t gap = t - W->last_reg_ul_ms;
         uint32_t allowed = (iv > W->last_reg_iv ? iv : W->last_reg_iv);
-        uint64_t slack = 60000U + 100ULL * sim_toa_ms(scen_uplink_dr(t), 63U) * 3U;
+        /* Duty cycle of the slowest data rate inside the gap: a frame queued
+         * at SF12 just before the rate went up still blocked the band. */
+        uint8_t dr = scen_uplink_dr(t);
+        for (uint64_t x = W->last_reg_ul_ms; x < t; x += 60000U) { uint8_t r = scen_uplink_dr(x); if (r < dr) dr = r; }
+        uint64_t slack = 60000U + 100ULL * sim_toa_ms(dr, 63U) * 3U;
         bool gw = true;
         for (uint64_t x = W->last_reg_ul_ms; x < t; x += 600000U)
             if (!scen_gateway_up(x) || scen_modem_mode(x) != 0) gw = false;

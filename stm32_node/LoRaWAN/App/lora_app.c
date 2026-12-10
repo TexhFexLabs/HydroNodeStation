@@ -1342,7 +1342,11 @@ static void EventCallback(void)
         }
         if (CertMode == false)
         {
-          /* Send first periodical uplink */
+          /* Send first periodical uplink. It is round 1 of a new cycle: no
+           * pre-measurement ran for it (after a link-check rejoin the old
+           * count could plan CO2 or PM that was never started). */
+          tx_counter = 0U;
+          sps_started = false;
           SendTxData(LORAWAN_USER_APP_PORT);
         }
         break;
