@@ -50,7 +50,7 @@
       "flags": 7
     },
     {
-      "name": "layout 2, factory defaults after join",
+      "name": "layout 2, factory SOC levels, normal",
       "hex": "020202020000012C0DAC0CE40C800E100001190A",
       "layout": 2,
       "firmware": "2.2",
@@ -66,6 +66,42 @@
       "flags": 1,
       "saveSocPercent": 25,
       "minimalSocPercent": 10
+    },
+    {
+      "name": "layout 2, revision 12 in minimal mode, values from NVM",
+      "hex": "020202020C0402580D7A0CB20C1C0DDE00031E0F",
+      "layout": 2,
+      "firmware": "2.2",
+      "hardware": 2,
+      "hardwareName": "HNS-PCB-1.1",
+      "revision": 12,
+      "powerState": "MINIMAL",
+      "intervalSeconds": 600,
+      "saveMv": 3450,
+      "recoveryMv": 3250,
+      "standbyMv": 3100,
+      "resumeMv": 3550,
+      "flags": 3,
+      "saveSocPercent": 30,
+      "minimalSocPercent": 15
+    },
+    {
+      "name": "layout 2, both SOC levels off, save mode",
+      "hex": "020202020D01012C0DAC0CE40C800E1000030000",
+      "layout": 2,
+      "firmware": "2.2",
+      "hardware": 2,
+      "hardwareName": "HNS-PCB-1.1",
+      "revision": 13,
+      "powerState": "SAVE",
+      "intervalSeconds": 300,
+      "saveMv": 3500,
+      "recoveryMv": 3300,
+      "standbyMv": 3200,
+      "resumeMv": 3600,
+      "flags": 3,
+      "saveSocPercent": 0,
+      "minimalSocPercent": 0
     },
     {
       "name": "layout 2, revision 7 in save mode, tiers 30/15",
@@ -132,7 +168,7 @@
       "hex": "000201020000012C0DAC0CE40C800E100001"
     },
     {
-      "name": "layout 2 with 18 bytes",
+      "name": "layout 2 with only 18 bytes",
       "hex": "020202020000012C0DAC0CE40C800E100001"
     },
     {
@@ -160,6 +196,30 @@
       "recoveryMv": 3300,
       "standbyMv": 3200,
       "resumeMv": 3600
+    },
+    {
+      "name": "revision 8, 600 s, thresholds as above, save SOC 25 %, minimal SOC 10 %",
+      "hex": "140802580D7A0CB20C1C0DDE190A",
+      "revision": 8,
+      "intervalSeconds": 600,
+      "saveMv": 3450,
+      "recoveryMv": 3250,
+      "standbyMv": 3100,
+      "resumeMv": 3550,
+      "saveSocPercent": 25,
+      "minimalSocPercent": 10
+    },
+    {
+      "name": "revision 9, station defaults, save SOC 30 %, minimal SOC off",
+      "hex": "1409012C0DAC0CE40C800E101E00",
+      "revision": 9,
+      "intervalSeconds": 300,
+      "saveMv": 3500,
+      "recoveryMv": 3300,
+      "standbyMv": 3200,
+      "resumeMv": 3600,
+      "saveSocPercent": 30,
+      "minimalSocPercent": 0
     },
     {
       "name": "14 bytes, revision 7, 600 s, 3.45/3.25/3.10/3.55, save 30 %, minimal 15 %",

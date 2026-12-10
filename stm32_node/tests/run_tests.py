@@ -49,6 +49,29 @@ with tempfile.TemporaryDirectory(prefix='hydronode-tests-') as temp:
         ''.join(f"    assert(PowerPolicy_Validate(&(power_thresholds_t){{{c['save']},{c['recovery']},{c['standby']},{c['resume']}}}) == {int(not c['expected'])}); /* {c['name']} */\n" for c in rows) +
         f'    puts("Power rules: {len(rows)} rows of the shared backend table passed");\n}}\n')
     compile_run(tmp, 'rules', [tmp/'rules.c', ROOT/'Core/Src/power_policy.c'])
+    # Shared settings vectors (backend copy is identical): every 0x14 downlink parses to its values,
+    # every layout-2 report is what the station builds for them.
+    sv = json.loads((ROOT/'tests/vectors/station-settings-vectors.json').read_text())
+    def arr(h): return '{' + ','.join('0x' + h[i:i+2] for i in range(0, len(h), 2)) + '}'
+    modes = {'NORMAL': 'POWER_NORMAL', 'SAVE': 'POWER_SAVE', 'RECOVERY': 'POWER_RECOVERY', 'MINIMAL': 'POWER_MINIMAL'}
+    body = []
+    for v in sv['downlink14']:
+        soc = (v.get('saveSocPercent', 40), v.get('minimalSocPercent', 20))
+        body.append(f"    {{ static const uint8_t b[] = {arr(v['hex'])}; device_settings_t d; DeviceSettings_Defaults(&d, 180); d.soc = (power_soc_t){{40, 20}};\n"
+                    f"      assert(DeviceSettings_ParseDownlink(b, sizeof b, &d)); assert(d.revision == {v['revision']} && d.interval_s == {v['intervalSeconds']});\n"
+                    f"      assert(d.th.save == {v['saveMv']} && d.th.recovery == {v['recoveryMv']} && d.th.standby == {v['standbyMv']} && d.th.resume == {v['resumeMv']});\n"
+                    f"      assert(d.soc.save == {soc[0]} && d.soc.minimal == {soc[1]}); }} /* {v['name']} */\n")
+    for v in sv['fport6']:
+        if v['layout'] < 2: continue
+        fw = v['firmware'].split('.')
+        body.append(f"    {{ static const uint8_t want[] = {arr(v['hex'])}; uint8_t out[SETTINGS_REPORT_LEN];\n"
+                    f"      device_settings_t d = {{.revision = {v['revision']}, .interval_s = {v['intervalSeconds']}, .th = {{{v['saveMv']}, {v['recoveryMv']}, {v['standbyMv']}, {v['resumeMv']}}},\n"
+                    f"                            .soc = {{{v['saveSocPercent']}, {v['minimalSocPercent']}}}}};\n"
+                    f"      settings_report_info_t i = {{.fw_major = {fw[0]}, .fw_minor = {fw[1]}, .hardware = {v['hardware']}, .mode = {modes[v['powerState']]}, .flags = {v['flags']}}};\n"
+                    f"      DeviceSettings_BuildReport(&d, &i, out); assert(sizeof want == sizeof out && memcmp(out, want, sizeof out) == 0); }} /* {v['name']} */\n")
+    (tmp/'svec.c').write_text('#include "device_settings.h"\n#include <assert.h>\n#include <stdio.h>\n#include <string.h>\nint main(void) {\n' +
+        ''.join(body) + f'    puts("Settings vectors: {len(sv["downlink14"])} downlinks and the layout-2 reports of the shared backend file passed");\n}}\n')
+    compile_run(tmp, 'svec', [tmp/'svec.c', ROOT/'Core/Src/device_settings.c', ROOT/'Core/Src/power_policy.c'])
     compile_run(tmp, 'faults', [ROOT/'tests/test_fault_report.c', ROOT/'Core/Src/fault_report.c'])
     compile_run(tmp, 'linkcheck', [ROOT/'tests/test_link_check.c', ROOT/'Core/Src/link_check.c'])
     gauge = function('Core/Src/max17048.c', 'static uint16_t max17048_soc_x100(uint16_t raw)') + '\n' + \
